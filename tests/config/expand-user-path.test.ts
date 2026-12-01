@@ -31,4 +31,13 @@ describe("OPENCODEX_HOME tilde expansion", () => {
     process.env.OPENCODEX_HOME = "~/.ocx-tilde-test";
     expect(getConfigDir()).toBe(join(homedir(), ".ocx-tilde-test"));
   });
+
+  test("switching or clearing an override in-process does not retain the previous root", () => {
+    process.env.OPENCODEX_HOME = "  ~/fixture one  ";
+    expect(getConfigDir()).toBe(join(homedir(), "fixture one"));
+    process.env.OPENCODEX_HOME = "~/fixture two";
+    expect(getConfigDir()).toBe(join(homedir(), "fixture two"));
+    process.env.OPENCODEX_HOME = "   ";
+    expect(getConfigDir()).toBe(join(homedir(), ".opencodex"));
+  });
 });

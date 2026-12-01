@@ -16,6 +16,10 @@ describe("parseStartOptions", () => {
     expect(parseStartOptions(["--port", "8080"])).toEqual({ port: 8080 });
   });
 
+  test("a missing --port value reports a port error even before another flag", () => {
+    expect(() => parseStartOptions(["--port", "--socks5-off"])).toThrow(/^Invalid port number$/);
+  });
+
   test("defaults --socks5 to 127.0.0.1:10808", () => {
     expect(parseStartOptions(["--socks5"])).toEqual({ socks5: DEFAULT_SOCKS5_PROXY });
   });
@@ -37,6 +41,18 @@ describe("parseStartOptions", () => {
       port: 10100,
       socks5: DEFAULT_SOCKS5_PROXY,
     });
+  });
+
+  test("an omitted SOCKS address leaves the following --port flag for the parser", () => {
+    expect(parseStartOptions(["--socks5", "--port", "65535"])).toEqual({
+      socks5: DEFAULT_SOCKS5_PROXY, port: 65535,
+    });
+  });
+
+  test("bracketed IPv6 shorthand requires a valid address", () => {
+    expect(parseStartOptions(["--socks5", "[::1]:1080"])).toEqual({ socks5: "socks5://[::1]:1080" });
+    expect(() => parseStartOptions(["--socks5", "[not-an-ip]:1080"]))
+      .toThrow(/^Invalid SOCKS5 address; expected socks5:\/\/host:port$/);
   });
 
   test("--socks5-off clears a saved SOCKS5 proxy", () => {

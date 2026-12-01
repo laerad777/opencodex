@@ -54,7 +54,8 @@ export function normalizeSocks5(raw: string): string {
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       throw new StartArgsError("Invalid SOCKS5 port number");
     }
-    return `socks5://${trimmed}`;
+    // Validate the completed URL just like an explicitly supplied socks5:// address.
+    return normalizeSocks5(`socks5://${trimmed}`);
   }
   throw new StartArgsError("Invalid SOCKS5 address; expected socks5://host:port");
 }
