@@ -174,10 +174,11 @@ describe("Zed Hosted AI provider", () => {
       return response;
     }) as typeof globalThis.fetch;
 
+    const body = JSON.stringify({ input: "synthetic replay", stream: false });
     const response = await zedLlmFetch(
       { userId: "user-1", accessToken: "access-token" },
       "/completions",
-      { fetchInit: { method: "POST", body: "{}" } },
+      { fetchInit: { method: "POST", headers: { "Idempotency-Key": "fixture-turn" }, body } },
     );
 
     expect(await response.text()).toBe("ok");
@@ -191,6 +192,33 @@ describe("Zed Hosted AI provider", () => {
     expect(calls[0]?.request.headers.get("authorization")).toBe("user-1 access-token");
     expect(calls[2]?.request.headers.get("authorization")).toBe("Bearer llm-token-1");
     expect(calls[4]?.request.headers.get("authorization")).toBe("Bearer llm-token-2");
+    expect(calls.filter(({ request }) => new URL(request.url).pathname === "/completions")
+      .map(({ request, body }) => [request.method, request.headers.get("idempotency-key"), body]))
+      .toEqual([["POST", "fixture-turn", body], ["POST", "fixture-turn", body]]);
+  });
+
+  test("a timeout refreshing a rejected bearer does not replay the completion", async () => {
+    const timeout = new DOMException("fixture deadline", "TimeoutError");
+    const paths: string[] = [];
+    let exchanged = false;
+    const fetchFn = (async (input, init) => {
+      const request = new Request(input, init);
+      const path = new URL(request.url).pathname;
+      paths.push(path);
+      if (path === "/client/users/me") return jsonResponse({ default_organization_id: "fixture-org" });
+      if (path === "/client/llm_tokens") {
+        if (exchanged) throw timeout;
+        exchanged = true;
+        return jsonResponse({ token: "fixture-first" });
+      }
+      if (path !== "/completions") throw new Error("unexpected fixture route");
+      expect(request.headers.get("authorization")).toBe("Bearer fixture-first");
+      return new Response(null, { status: 401 });
+    }) as typeof fetch;
+    await expect(zedLlmFetch({ userId: "fixture-user", accessToken: "fixture-access" }, "/completions", {
+      fetchFn, fetchInit: { method: "POST", body: "{}" },
+    })).rejects.toBe(timeout);
+    expect(paths).toEqual(["/client/users/me", "/client/llm_tokens", "/completions", "/client/llm_tokens"]);
   });
 
   test("wraps the existing provider builders in Zed's completions envelope", async () => {

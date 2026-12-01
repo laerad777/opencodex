@@ -3,6 +3,21 @@ import { discoverXaiOAuthEndpoints, postXaiToken, XaiTokenRequestError } from ".
 const original=globalThis.fetch; afterEach(()=>{globalThis.fetch=original;});
 function queue(items:Array<Response|Error>){let n=0;globalThis.fetch=(async()=>{const x=items[n++]!;if(x instanceof Error)throw x;return x;}) as typeof fetch;return()=>n;}
 const body={grant_type:"refresh_token",client_id:"client",refresh_token:"secret"}; const ok=()=>new Response(JSON.stringify({access_token:"a",refresh_token:"r",expires_in:3600}));
+test("successive refresh throttles use their own delay and stop with the last provider error", async () => {
+  const calls = queue([
+    new Response(null, { status: 429, headers: { "retry-after": "2" } }),
+    new Response(null, { status: 429 }),
+    Response.json({ error: "slow_down" }, { status: 429, headers: { "retry-after": "5" } }),
+    ok(), // A fourth send would incorrectly hide the final refusal.
+  ]);
+  const delays: number[] = [];
+  await expect(postXaiToken("https://auth.example.invalid/token", body, undefined, {
+    sleep: async ms => { delays.push(ms); }, random: () => 0.5,
+  })).rejects.toMatchObject({ status: 429, oauthError: "slow_down", retryAfterMs: 5_000 });
+  expect(delays).toEqual([2_000, 250]);
+  expect(calls()).toBe(3);
+});
+
 describe("xAI retry",()=>{
  test("network retry succeeds",async()=>{const calls=queue([new Error("net"),ok()]),d:number[]=[];await postXaiToken("https://auth.x.ai/token",body,undefined,{sleep:async x=>{d.push(x)},random:()=>.5});expect(calls()).toBe(2);expect(d).toEqual([100]);});
  test("429 and 5xx retry at most three attempts",async()=>{const calls=queue([new Response("",{status:429}),new Response("",{status:503}),ok()]),d:number[]=[];await postXaiToken("https://auth.x.ai/token",body,undefined,{sleep:async x=>{d.push(x)},random:()=>.5});expect(calls()).toBe(3);expect(d).toEqual([100,250]);});
