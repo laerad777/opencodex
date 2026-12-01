@@ -41,6 +41,75 @@ async function collectWithComments(chunks: string[]) {
 }
 
 describe("text/event-stream decoder", () => {
+  for (const ending of ["\n", "\r\n"]) {
+    test("decodes byte-split UTF-8 and framing with " + JSON.stringify(ending), async () => {
+      const wire = ["event: token", "data: 새", ": heartbeat", "data: 𐀀", "", "data: [DONE]", "", ""].join(ending);
+      const bytes = new TextEncoder().encode(wire);
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i++) controller.enqueue(bytes.subarray(i, i + 1));
+          controller.close();
+        },
+      });
+      const translatorBudget = createTranslatorBudget();
+      try {
+        const records = [];
+        for await (const record of decodeServerSentEvents(source, { includeComments: true, translatorBudget })) {
+          records.push(record);
+        }
+        expect(records).toEqual([
+          { kind: "comment", comment: "heartbeat" },
+          { kind: "event", event: "token", data: "새\n𐀀" },
+          { kind: "event", data: "[DONE]" },
+        ]);
+      } finally {
+        translatorBudget.dispose();
+      }
+    });
+  }
+
+  test.each(["data: pending", "data: pending\n\n"])("abort discards undelivered input: %j", async tail => {
+    const abort = new AbortController();
+    const translatorBudget = createTranslatorBudget();
+    const wire = new TextEncoder().encode("data: first\n\n" + tail);
+    const source = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(wire); } });
+    const events = decodeServerSentEvents(source, { translatorBudget, signal: abort.signal });
+    try {
+      expect((await events.next()).value).toEqual({ data: "first" });
+      abort.abort();
+      expect((await events.next()).done).toBe(true);
+      expect(source.locked).toBe(false);
+      expect(translatorBudget.snapshot().currentBytes).toBe(0);
+    } finally {
+      await events.return(undefined);
+      translatorBudget.dispose();
+    }
+  });
+
+  test("abort of an idle read does not flush a pending event as clean EOF", async () => {
+    const abort = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    let reason: unknown;
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode("event: stop\ndata: incomplete")); },
+      pull() { waiting.resolve(); },
+      cancel(value) { reason = value; },
+    }, { highWaterMark: 0 });
+    const translatorBudget = createTranslatorBudget();
+    const events = decodeServerSentEvents(source, { translatorBudget, signal: abort.signal });
+    try {
+      const pending = events.next();
+      await waiting.promise;
+      abort.abort(new Error("client stopped"));
+      expect((await pending).done).toBe(true);
+      expect(reason).toBe(abort.signal.reason);
+      expect(translatorBudget.snapshot().currentBytes).toBe(0);
+    } finally {
+      await events.return(undefined);
+      translatorBudget.dispose();
+    }
+  });
+
   test("preserves event state across arbitrary reader chunks", async () => {
     expect(await collect([
       "event: content_",
@@ -91,7 +160,7 @@ describe("text/event-stream decoder", () => {
 
   test("admits 17 MiB and exact 32 MiB logical events while accounting source/value overlap", async () => {
     for (const size of [17 * 1024 * 1024, TRANSLATOR_MAX_SSE_EVENT_BYTES]) {
-      const payload = "x".repeat(size);
+      const payload = "head" + "x".repeat(size - 8) + "tail";
       const translatorBudget = createTranslatorBudget({ maxTurnBytes: 4 * TRANSLATOR_MAX_SSE_EVENT_BYTES });
       try {
         const records = [];
@@ -100,7 +169,7 @@ describe("text/event-stream decoder", () => {
           { translatorBudget },
         )) records.push(record);
         expect(records).toHaveLength(1);
-        expect(records[0]?.data.length).toBe(size);
+        expect(records[0]?.data).toBe(payload);
         expect(translatorBudget.snapshot().highWaterBytes).toBeGreaterThanOrEqual(3 * size);
         expect(translatorBudget.snapshot().currentBytes).toBe(0);
       } finally {

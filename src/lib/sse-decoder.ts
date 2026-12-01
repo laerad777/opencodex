@@ -318,6 +318,7 @@ export async function* decodeServerSentEvents(
         } finally {
           translatorBudget.releaseRetained(accepted.bytes, scope);
         }
+        if (signal?.aborted) return;
       }
       offset = newline + 1;
     }
@@ -326,6 +327,8 @@ export async function* decodeServerSentEvents(
   try {
     while (true) {
       const { done, value } = await reader.read();
+      // reader.cancel() also resolves read() with done: true; only natural EOF flushes a tail.
+      if (signal?.aborted) return;
       if (value) {
         const sourceBytes = value.byteLength;
         const sourceReservation = translatorBudget.reserveTransient(sourceBytes, scope);
@@ -343,6 +346,7 @@ export async function* decodeServerSentEvents(
       if (!done) continue;
       const finalDecoded = decoder.decode();
       yield* consumeDecoded(finalDecoded);
+      if (signal?.aborted) return;
       if (lineBuffer.length > 0) {
         const accepted = acceptLine();
         if (accepted) {
@@ -353,6 +357,7 @@ export async function* decodeServerSentEvents(
           }
         }
       }
+      if (signal?.aborted) return;
       const finalRecord = dispatch();
       if (finalRecord) {
         try {

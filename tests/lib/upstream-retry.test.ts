@@ -1,3 +1,4 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { formatErrorResponse as formatReplaySafetyError } from "../../src/bridge/errors";
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
@@ -457,6 +458,28 @@ describe("retryBackoffDelayMs", () => {
     const mock = mockDoFetch([first, new Response("duplicate")]);
     expect(await fetchWithTransientRetry(mock.doFetch)).toBe(first);
     expect(mock.calls).toHaveLength(1);
+  });
+
+  test("an SSE request waits until the Retry-After HTTP date before opening the stream", async () => {
+    silenceWarn();
+    jest.useFakeTimers();
+    try {
+      const start = Date.UTC(2030, 0, 1);
+      jest.setSystemTime(start);
+      const limited = new Response(null, { status: 503, headers: { "Retry-After": new Date(start + 3000).toUTCString() } });
+      const ready = new Response("data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+      const { calls, doFetch } = mockDoFetch([limited, ready]);
+      const pending = fetchWithTransientRetry(doFetch);
+      await nextTurn();
+      jest.advanceTimersByTime(2999);
+      await nextTurn();
+      expect(calls).toEqual([0]);
+      jest.advanceTimersByTime(1);
+      expect(await (await pending).text()).toBe("data: [DONE]\n\n");
+      expect(calls).toEqual([0, 1]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("an instruction inside the wait deadline is still honoured before retrying (#4546)", async () => {

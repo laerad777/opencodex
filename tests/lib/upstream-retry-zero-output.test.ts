@@ -58,6 +58,22 @@ afterEach(() => {
 });
 
 describe("wrapWithZeroOutputRefetch", () => {
+  test("a 503 reconnect with Retry-After preserves the original reset instead of replaying again", async () => {
+    silenceWarn();
+    const reset = resetError();
+    let discarded = false;
+    let reconnects = 0;
+    const wrapped = wrapWithZeroOutputRefetch(failingStream(reset), async () => {
+      reconnects++;
+      return new Response(new ReadableStream({ cancel() { discarded = true; } }), {
+        status: 503, headers: { "Retry-After": "5", "Content-Type": "text/event-stream" },
+      });
+    }, allow);
+    await expect(collect(wrapped)).rejects.toBe(reset);
+    expect(discarded).toBe(true);
+    expect(reconnects).toBe(1);
+  });
+
   test("swaps in the replacement stream on a zero-byte reset", async () => {
     silenceWarn();
     let calls = 0;
