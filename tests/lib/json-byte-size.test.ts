@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
-import { isTranslatorBudgetExceededError } from "../../src/lib/translator-budget";
+import { isTranslatorBudgetExceededError, TranslatorBudgetExceededError } from "../../src/lib/translator-budget";
 
 const serialized = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
 
@@ -36,7 +36,16 @@ describe("jsonUtf8Bytes", () => {
     expect(reads).toBeLessThan(16);
   });
 
-  test("applies optional depth and node limits to the serialized values, including array holes", () => {
+  test("charges sparse array slots as serialized nulls against byte and node budgets", () => {
+    const rows = new Array<string>(3);
+    rows[1] = "ok";
+    const bytes = serialized(rows); // [null,"ok",null]
+    expect(jsonUtf8Bytes(rows, bytes, { maxDepth: 1, maxNodes: 4 })).toBe(bytes);
+    expect(() => jsonUtf8Bytes(rows, bytes - 1)).toThrow(TranslatorBudgetExceededError);
+    expect(() => jsonUtf8Bytes(rows, bytes, { maxDepth: 1, maxNodes: 3 })).toThrow(RangeError);
+  });
+
+  test("applies optional depth and node limits to the serialized values", () => {
     const value = { rows: [undefined, 7], omitted: undefined };
     expect(jsonUtf8Bytes(value, 100, { maxDepth: 2, maxNodes: 4 })).toBe(serialized(value));
     expect(() => jsonUtf8Bytes(value, 100, { maxDepth: 1, maxNodes: 4 })).toThrow(RangeError);
