@@ -5,11 +5,17 @@
 # so a bare `bun test` — or `bun test tests/` (a substring filter that also matches
 # devlog/opencode-cursor/tests/) — drags them in and reports hundreds of spurious failures.
 # `root` pins discovery to ./tests so every invocation stays on the real suite.
+# File-level `--parallel` has no bunfig key; `scripts/test.ts` passes it for `bun run test`.
 # The npm script already uses `bun test ./tests/`; this makes a bare `bun test` behave the same.
 [test]
 root = "tests"
-# Sandboxes HOME/OPENCODEX_HOME/CODEX_HOME and arms the real-home write guard for EVERY
-# invocation, including a bare `bun test <file>` that skips `scripts/test.ts`. A test
-# once overwrote a real user config through that unwrapped path; see
-# devlog/_fin/260730_codex_rs_upstream_v2_live_handoff/070.
+# Sandboxes HOME/OPENCODEX_HOME/CODEX_HOME and arms the real-home write guard for every
+# invocation THAT READS THIS FILE, including a bare `bun test <file>` that skips
+# `scripts/test.ts`. A test once overwrote a real user config through that unwrapped path;
+# see devlog/_fin/260730_codex_rs_upstream_v2_live_handoff/070.
+#
+# That qualifier is load-bearing. Bun resolves bunfig.toml from the CURRENT WORKING
+# DIRECTORY, so `cd /tmp && bun test <repo>/tests/x.test.ts` loads no preload at all: nothing
+# is sandboxed. The guard still arms from the test-file entry (src/lib/test-home-guard.ts)
+# and refuses writes to the real home. Tests that write config must pin an isolated OPENCODEX_HOME.
 preload = ["./tests/preload.ts"]

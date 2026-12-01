@@ -11,7 +11,7 @@ opencode 从合并后的 JSON 配置层读取 provider，而不是从环境变�
 ocx opencode
 ```
 
-这会确保代理正在运行，并只为该进程注入生成的 `provider.opencodex` block 来启动 opencode。额外参数会原样透传：`ocx opencode run "hello"`。
+这会确保代理正在运行，并为该进程注入生成的 `provider.opencodex` 和 `providers.opencodex` block 来启动 opencode。额外参数会原样透传：`ocx opencode run "hello"`。
 
 路由模型会在选择器里作为 `opencodex` provider 出现：
 
@@ -20,19 +20,21 @@ opencodex/kiro/glm-5
 opencodex/gpt-5.6-sol      # native slugs stay unprefixed
 ```
 
+只有当规范 `openai` provider 已启用且不处于 Codex Direct 模式时，不带前缀的原生 OpenAI `gpt-*` 行才会出现；开启 Codex Direct 模式时，可用的账号限定 `<namespace>/gpt-*` 行仍会保留在导出结果中。Direct 模式转发每个调用方自己的 OpenAI 凭据，而 opencode 发送的是代理的密钥；`openai` provider 被禁用时，代理会拒绝所有不带前缀的 `gpt-*` 选择器。在这两种状态下，启动器、托管集成和 `ocx export` 都会省略不带前缀的 `gpt-*` 行，而不是提供一个无法运行的模型。
+
 ## 你的配置绝不会被修改
 
-启动器不会复制或重写 `~/.config/opencode/opencode.json`、项目中的 `opencode.json` / `opencode.jsonc`，也不会处理任何其他磁盘上的配置层。它可能会读取全局或项目配置，以检测是否存在 `provider.opencodex` 覆盖；而你现有的 providers、agents、keybinds、MCP 条目以及相对路径的 `{file:…}` 引用，都会继续从它们原本的文件中解析。
+启动器不会复制或重写 `~/.config/opencode/opencode.json`、项目中的 `opencode.json` / `opencode.jsonc`，也不会处理任何其他磁盘上的配置层。它可能会读取全局或项目配置，以检测是否存在 `provider.opencodex` 或 `providers.opencodex` 覆盖；而你现有的 providers、agents、keybinds、MCP 条目以及相对路径的 `{file:…}` 引用，都会继续从它们原本的文件中解析。
 
-仅在这次启动中，opencodex 会通过 OpenCode 的内联运行时层添加生成的 `provider.opencodex` block。该层会在全局/自定义/项目配置之后合并，并且只会对这个子进程覆盖冲突的键。
+仅在这次启动中，opencodex 会通过 OpenCode 的内联运行时层添加生成的 `provider.opencodex` 和 `providers.opencodex` block。该层会在全局/自定义/项目配置之后合并，并且只会对这个子进程覆盖冲突的键。
 
 | Layer | `ocx opencode` 下的行为 |
 | --- | --- |
 | Global / custom / project config | 原样保留在磁盘上，不做任何改动 |
-| Inline runtime (`OPENCODE_CONFIG_CONTENT`) | 只接收生成的 `provider.opencodex` block |
+| Inline runtime (`OPENCODE_CONFIG_CONTENT`) | 接收生成的 `provider.opencodex` 和 `providers.opencodex` 两个 block（与继承的内联配置合并） |
 | Relative `{file:…}` paths | 仍然按最初定义它们的配置文件来解析 |
 
-如果全局或项目配置里也定义了 `provider.opencodex`，启动器会打印一条提示信息：`ocx opencode` 的运行时层会在这次启动中覆盖它。
+如果全局或项目配置里也定义了 `provider.opencodex` 或 `providers.opencodex`，启动器会打印一条提示信息：`ocx opencode` 的运行时层会在这次启动中覆盖它。
 
 ## 把这个 block 放进你自己的配置里
 
@@ -45,7 +47,7 @@ ocx export --client opencode
 代理必须正在运行。该命令会打印配置、规范目标路径（`~/.config/opencode/opencode.json`，如果设置了 `XDG_CONFIG_HOME` 则位于其下）、合并警告，以及环境变量导出行。它绝不会修改那个文件 - 上面的说明依然成立，而把这个 block 挪进你的配置是你明确做出的动作。
 
 :::caution[合并，不要替换]
-请把 `provider.opencodex` block 合并进你现有的配置。用导出的文件直接替换整个配置会破坏你其他的 providers、agents、keybinds 和 MCP 条目。`ocx export --out` 会明确拒绝覆盖已存在的文件，原因正是如此，因此请把 `--out` 指向一个临时路径，然后把 block 复制过去：
+请把 `provider.opencodex` 和 `providers.opencodex` 两个 block 都合并进你现有的配置。用导出的文件直接替换整个配置会破坏你其他的 providers、agents、keybinds 和 MCP 条目。`ocx export --out` 会明确拒绝覆盖已存在的文件，原因正是如此，因此请把 `--out` 指向一个临时路径，然后把这两个 block 复制过去：
 
 ```bash
 ocx export --client opencode --out ~/opencodex-opencode.json
@@ -54,7 +56,7 @@ ocx export --client opencode --out ~/opencodex-opencode.json
 
 与启动器的运行时 block 不同，合并后的 block 是一个静态快照：它不会跟随你的目录变化。每当你新增 provider 或调整 model 可见性后，都要重新运行 `ocx export`。
 
-合并完成后，在启动 opencode 之前导出 admission key - 除非代理绑定在 loopback 上，那种情况下不需要：
+合并完成后，在启动 opencode 之前导出 admission key。仅绑定 loopback 的监听器不会校验它，但 OpenCode 会拒绝未设置的 key，因此在那里任意非空值即可：
 
 ```bash
 export OPENCODEX_OPENCODE_API_KEY=<your key>
@@ -75,9 +77,11 @@ loopback 示例：
 
 非 loopback 示例：
 
+这是远程客户端的手动配置示例。请先配置 TLS 前端，再使用其 HTTPS URL；OpenCodex 本身不终止 TLS，`ocx opencode` 也不会自动发现该 URL。即使在局域网中，明文 HTTP 也会在传输时暴露准入凭据。另一种方式是让代理绑定回环地址，并使用本地 SSH 隧道。参见[数据监听器的 TLS](/zh-cn/guides/remote-hub/#giving-the-data-listener-tls)。
+
 ```json
 "options": {
-  "baseURL": "http://192.168.1.10:10100/v1",
+  "baseURL": "https://proxy.example.com/v1",
   "headers": {
     "x-opencodex-api-key": "{env:OPENCODEX_OPENCODE_API_KEY}"
   }
@@ -86,7 +90,7 @@ loopback 示例：
 
 真实值只会通过子进程环境传递。`OPENCODEX_API_AUTH_TOKEN` 优先，然后是加固后的服务 token 文件，最后才是配置的 API key - 而非 loopback 绑定正是需要这个 API key。
 
-loopback 绑定（`127.0.0.1`，默认值）不会进行任何认证，所以 `{env:…}` 引用是惰性的，你可以不设置该变量。它只在 `hostname` 超出 loopback 范围时才有意义；参见 [Remote access](/reference/configuration/#remote-access)。这个 admission key 是 opencodex 自己的，与在 [Providers](/guides/providers/) 下配置的上游 provider keys 无关。
+loopback 绑定（`127.0.0.1`，默认值）不要求数据面 key。但 OpenCode 本身需要非空的 `apiKey`：未设置的 `{env:…}` 引用会在发送请求前以 `Missing auth credential: apiKey` 被拒绝。当托管集成或仪表盘的客户端配置指向无认证的 loopback 监听器时，会把非机密占位符 `opencodex-loopback` 写为 `apiKey`，无需导出任何内容。包括 `ocx export` 在内的其他路径保留该引用：在需要的地方导出 admission key，在不检查 key 的 loopback 绑定上把任意非空值导出为 `OPENCODEX_OPENCODE_API_KEY`。仅凭 loopback URL 无法确定不会检查 key：绑定在 `0.0.0.0` 的公开监听器即使经由 `127.0.0.1` 访问，仍然要求可接受的 key；经由 SSH 转发访问的已认证监听器也是如此。只要目标会检查 key 就必须导出，例如 `hostname` 超出 loopback 范围且客户端未指向无认证的 loopback 监听器时；参见 [Remote access](/zh-cn/reference/configuration/server/#远程访问)。这个 admission key 是 opencodex 自己的，与在 [Providers](/guides/providers/) 下配置的上游 provider keys 无关。
 
 ## 回滚
 
@@ -96,7 +100,7 @@ loopback 绑定（`127.0.0.1`，默认值）不会进行任何认证，所以 `{
 
 只有当目录报告了权威的 context window 时，才会写入 `limit.context`；如果没有报告，整个 `limit` block 会被省略，opencode 则继续使用自己的默认值。
 
-opencode 的 schema 会拒绝一个包含 `context` 但不包含 `output` 的 `limit` block，而目录没有按模型粒度提供权威的 output 字段，因此会同时写入一个 `32000` 的 `output` budget，并将其钳制到 context window 以内，确保不会给小 context 模型分配 `output > context`。这个数值只是为了满足 schema - 它并不是对任何具体模型真实上限的声明。
+输出上限使用目录或生成元数据中已知的模型上限，仅在未知时回退到 `32000`。输出上限始终不超过 context window；已知低于 `32000` 的上限也会保留。
 
 `opencodex` provider block 会在每次启动时重新生成，所以在其中做的逐模型调整不会保留。若要自定义条目，请把它们放到你自己的 provider key 下。
 

@@ -14,9 +14,11 @@ export type OAuthHealthReason =
   | "quota"
   | "unauthorized"
   | "forbidden"
+  | "tos_violation"
   | "refresh_failed"
   | "refresh_conflict"
   | "metadata_mismatch"
+  | "validation_pending"
   | "stale_credentials";
 
 export type OAuthHealthView = {
@@ -74,11 +76,14 @@ export function oauthHealthLabelKey(health: OAuthHealthView | undefined): TKey |
       : "pws.healthLabel.quotaLimited";
   }
   if (health.status === "reauth_required") {
+    if (health.reason === "tos_violation") return "pws.healthLabel.accountSuspended";
     return health.reason === "refresh_failed"
       ? "pws.healthLabel.refreshFailed"
       : "pws.healthLabel.reauthRequired";
   }
   switch (health.reason) {
+    case "validation_pending":
+      return "pws.healthLabel.validationPending";
     case "refresh_conflict":
       return "pws.healthLabel.credentialConflict";
     case "metadata_mismatch":
@@ -111,7 +116,13 @@ export function formatOAuthHealthSummary(
     );
   }
   if (health.status === "reauth_required") {
-    return t("pws.healthSummary.reauthRequired", { provider, account });
+    const key = health.reason === "tos_violation"
+      ? "pws.healthSummary.accountSuspended"
+      : "pws.healthSummary.reauthRequired";
+    return t(key, { provider, account });
+  }
+  if (health.reason === "validation_pending") {
+    return t("pws.healthSummary.validationPending", { provider, account });
   }
   if (health.reason === "refresh_conflict") {
     return t("pws.healthSummary.credentialConflict", { provider, account });
@@ -170,4 +181,3 @@ export function doctorCopyButtonLabel(
   if (!outcome) return t("pws.copyDoctor");
   return outcome === "copied" ? t("pws.doctorCopied") : t("pws.doctorCopyUnavailable");
 }
-

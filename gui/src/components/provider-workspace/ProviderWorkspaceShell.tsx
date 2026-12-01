@@ -5,6 +5,10 @@
  * arrive in WP090/091; until then the slot renders a real placeholder message.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useKeyedClientResource } from "../../client-resource";
+import { createBoundedFetch } from "../../bounded-fetch";
+import { readUsageMetadata, readUsageResponseJson, usageSummary30dResourceKey, type UsageReadMetadata } from "../../usage-summary-resource";
+import { UsageIncompleteNotice } from "../usage-incomplete-notice";
 import { useT } from "../../i18n/shared";
 import { IconFilter, IconSearch, IconBoxes, IconGlobe, IconLock, IconKey, IconTrash } from "../../icons";
 import {
@@ -21,13 +25,23 @@ import {
 import { providerKind } from "../../provider-workspace/kind";
 import { readJsonIfOk, readJsonOrThrow } from "../../fetch-json";
 import { readSessionListCache, writeSessionListCache } from "../../session-list-cache";
-import { countAvailableModels, parseAvailableModels, parseLiveModelCounts, parseSelectedModels, type ProviderAvailableModels, type ProviderLiveModelCounts, type ProviderModelCounts, type ProviderSelectedModels } from "../../provider-workspace/usage";
-import type { ProviderQuotaReportView } from "../../provider-workspace/report";
+import { buildProviderModelUsage, buildProviderUsageTotals } from "../../provider-workspace/usage";
+import {
+  freshQuotaReportRecord,
+  freshQuotaReportsFromResponse,
+  type ProviderQuotaReportView,
+} from "../../provider-workspace/report";
 import { formatProviderDisplayName } from "../../provider-icons";
 import { RailRow } from "./ProviderRail";
 import type { PricingFilter, ProviderModelUsageRow, ProviderUsageTotals, StatusFilter, TypeFilter } from "./types";
 import ProviderOverviewDashboard from "./ProviderOverviewDashboard";
 import ProviderJsonEditor, { type JsonEditorState } from "./ProviderJsonEditor";
+import { providerDraftTargetLabel } from "../../provider-workspace/target-drafts";
+
+import type { ModelRow } from "../../pages/models-shared";
+import { parseModelInventory, countModelInventory, parseModelSelection, parseProviderDiscoveryMap } from "../../provider-workspace/model-inventory";
+import type { ProviderDiscoverySummary } from "../../models-groups";
+import { useProviderModelVisibility, type ProviderModelVisibility } from "../../provider-workspace/use-provider-model-visibility";
 
 export type AddProviderIntent = { tier?: "accounts" | "free" | "paid"; custom?: boolean };
 
@@ -40,9 +54,14 @@ export interface DetailSlotData {
   /** Did the last successful discovery return rows? Server-reported, never inferred. */
   hasLiveModels: boolean;
   selectedModels: string[];
+  modelRows: ModelRow[] | null;
+  modelRevision: string;
+  modelRowsReady: boolean;
   modelsLoading: boolean;
   modelsLoadFailed: boolean;
   onRetryModels?: () => void;
+  /** Model on/off, owned here so a provider or tab switch never cancels a write. */
+  modelVisibility?: ProviderModelVisibility;
 }
 
 const SORT_DEFS: { id: ProviderSortMode; labelKey: "pws.sort.az" | "pws.sort.za" | "pws.sort.freePaid" | "pws.sort.paidFree" | "pws.sort.accountsFirst" }[] = [
@@ -53,54 +72,18 @@ const SORT_DEFS: { id: ProviderSortMode; labelKey: "pws.sort.az" | "pws.sort.za"
   { id: "accounts-first", labelKey: "pws.sort.accountsFirst" },
 ];
 
-const QUOTA_REPORT_MAX_AGE_MS = 30 * 60_000;
-
-function freshQuotaReport(value: unknown, now: number): ProviderQuotaReportView | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const row = value as Record<string, unknown>;
-  if (typeof row.updatedAt !== "number" || !Number.isFinite(row.updatedAt)) return null;
-  if (now - row.updatedAt >= QUOTA_REPORT_MAX_AGE_MS) return null;
-  if (!("quota" in row)) return null;
-  if (row.label !== undefined && typeof row.label !== "string") return null;
-  if (row.source !== undefined && typeof row.source !== "string") return null;
-  return {
-    ...(typeof row.label === "string" ? { label: row.label } : {}),
-    ...(typeof row.source === "string" ? { source: row.source } : {}),
-    updatedAt: row.updatedAt,
-    quota: row.quota,
-    ...(row.aggregation !== undefined ? { aggregation: row.aggregation } : {}),
-  };
-}
-
-function freshQuotaReportRecord(value: unknown, now = Date.now()): Record<string, ProviderQuotaReportView> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const out: Record<string, ProviderQuotaReportView> = {};
-  for (const [provider, raw] of Object.entries(value)) {
-    const report = freshQuotaReport(raw, now);
-    if (provider.trim() && report) out[provider] = report;
-  }
-  return out;
-}
-
+// The freshness predicate itself lives in provider-workspace/report.ts so it can be unit
+// tested; this module exports only its component, so a predicate defined here would be
+// reachable only through a full DOM render.
 function readFreshQuotaReportCache(key: string): Record<string, ProviderQuotaReportView> | null {
   return freshQuotaReportRecord(readSessionListCache<unknown>(key));
-}
-
-function freshQuotaReportsFromResponse(value: unknown, now = Date.now()): Record<string, ProviderQuotaReportView> {
-  if (!Array.isArray(value)) return {};
-  const out: Record<string, ProviderQuotaReportView> = {};
-  for (const raw of value) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const provider = (raw as Record<string, unknown>).provider;
-    const report = freshQuotaReport(raw, now);
-    if (typeof provider === "string" && provider.trim() && report) out[provider] = report;
-  }
-  return out;
 }
 
 export default function ProviderWorkspaceShell({
   providers,
   apiBase,
+  targetKey,
+  targetLabel,
   defaultProvider,
   selectedName,
   onSelect,
@@ -110,14 +93,22 @@ export default function ProviderWorkspaceShell({
   jsonEditor,
   jsonSaving = false,
   modelsRefreshToken = 0,
+  fetchDiscovery = false,
+  onModelsSettled,
   activeAccountNeedsReauth,
   /** Stable key of active OAuth account ids — refetch overview quotas after account switch. */
   quotaRefreshEpoch = 0,
   quotaForceRefresh = false,
+  onQuotaRefreshSettled,
+  onRefreshAllQuotas,
   detail,
 }: {
   providers: Record<string, WorkspaceProvider>;
   apiBase: string;
+  /** Logical target identity for target-scoped usage caches. */
+  targetKey?: string;
+  /** Nonsecret logical target label for draft/save-target copy. */
+  targetLabel?: string;
   defaultProvider: string;
   selectedName: string | null;
   onSelect: (name: string | null) => void;
@@ -129,6 +120,10 @@ export default function ProviderWorkspaceShell({
   jsonSaving?: boolean;
   /** Bump after login/config changes so /api/selected-models is refetched. */
   modelsRefreshToken?: number;
+  /** Join per-provider `/api/providers` discovery status into the revision-bound model snapshot. */
+  fetchDiscovery?: boolean;
+  /** Registration feedback re-reads config only after this discovery actually settles. */
+  onModelsSettled?: (ok: boolean) => void;
   activeAccountNeedsReauth?: Record<string, boolean>;
   /**
    * Monotonic quota revision. It moves only when something actually invalidates the quota
@@ -136,27 +131,47 @@ export default function ProviderWorkspaceShell({
    * data arriving on a cold load no longer re-triggers the read once per provider.
    */
   quotaRefreshEpoch?: number;
+  /**
+   * Called when a FORCED quota read settles, with whether it succeeded.
+   *
+   * The shell owns the only `/api/provider-quotas` read in this workspace, forced
+   * `?refresh=1` included — the header QuotaSummaryBar keeps a separate passive 60s read
+   * that never forces one — so the shell owns the only truthful completion signal for a
+   * forced refresh. An operator-facing refresh button that resolved on its own would report
+   * success before the response landed: `fetchProviderQuotas(true)` is a synchronous state
+   * bump, not a request.
+   */
+  onQuotaRefreshSettled?: (ok: boolean, epoch: number) => void;
   /** True when the bump came from a mutation that needs the server to bypass its TTL. */
   quotaForceRefresh?: boolean;
+  /**
+   * Force a fresh read of every provider's quota from the aggregate overview.
+   * Omitted when the page cannot drive one, which is what hides the control.
+   */
+  onRefreshAllQuotas?: () => Promise<boolean>;
   /** Detail body for the selected provider (WP090); a placeholder renders when absent. */
   detail?: (item: WorkspaceItem, data: DetailSlotData) => ReactNode;
 }) {
   const t = useT();
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>({ ready: true, needsSetup: true, disabled: true });
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>({ ready: true, needsSetup: true, unverified: true, disabled: true });
   const [pricingFilter, setPricingFilter] = useState<PricingFilter>({ free: true, paid: true });
   const [typeFilter, setTypeFilter] = useState<TypeFilter>({ cloud: true, local: true, selfHosted: true, login: true });
   const [sortMode, setSortMode] = useState<ProviderSortMode>("az");
   const [filterOpen, setFilterOpen] = useState(false);
   const [railFocusName, setRailFocusName] = useState<string | null>(null);
-  const [modelCounts, setModelCounts] = useState<ProviderModelCounts>({});
-  const [availableModels, setAvailableModels] = useState<ProviderAvailableModels>({});
-  const [liveModelCounts, setLiveModelCounts] = useState<ProviderLiveModelCounts>({});
-  const [selectedModels, setSelectedModels] = useState<ProviderSelectedModels>({});
+  const [modelSnapshot, setModelSnapshot] = useState<{
+    revision: string; rows: ModelRow[]; selection: ReturnType<typeof parseModelSelection>;
+    discovery?: Record<string, ProviderDiscoverySummary>;
+  } | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsLoadFailed, setModelsLoadFailed] = useState(false);
-  const quotasCacheKey = `ocx.providers.quotas.v1:${apiBase}`;
-  const usageCacheKey = `ocx.providers.usage.v1:${apiBase}`;
+  const cacheTarget = targetKey ?? apiBase;
+  const quotasCacheKey = `ocx.providers.quotas.v1:${cacheTarget}`;
+  const usageCacheKey = `ocx.providers.usage.v2:${cacheTarget}`;
+  const [usageMetadata, setUsageMetadata] = useState<UsageReadMetadata>(() => (
+    readUsageMetadata(readSessionListCache(usageCacheKey))
+  ));
   const [usageTotals, setUsageTotals] = useState<Record<string, ProviderUsageTotals>>(() => (
     readSessionListCache<{ totals: Record<string, ProviderUsageTotals> }>(usageCacheKey)?.totals ?? {}
   ));
@@ -172,7 +187,17 @@ export default function ProviderWorkspaceShell({
     return !cached || Object.keys(cached).length === 0;
   });
   const [modelsLoadEpoch, setModelsLoadEpoch] = useState(0);
+  const modelRevision = JSON.stringify([apiBase, cacheTarget, modelsRefreshToken, modelsLoadEpoch]);
+  const modelRowsReady = modelSnapshot?.revision === modelRevision && !modelsLoading && !modelsLoadFailed;
+  const modelCounts = useMemo(() => countModelInventory(modelSnapshot?.rows ?? []), [modelSnapshot]);
+  const modelsSettled = useRef(onModelsSettled);
+  useEffect(() => { modelsSettled.current = onModelsSettled; }, [onModelsSettled]);
   const filterWrapRef = useRef<HTMLDivElement>(null);
+  // Shared usage-summary key: all four subscribers raise the deadline together (30d usage is ~5s cold).
+  const usageResource = useKeyedClientResource(usageSummary30dResourceKey(apiBase, "all", targetKey), [apiBase, targetKey], async (signal) => {
+    const res = await fetch(apiBase + "/api/usage?range=30d", { signal });
+    return await readUsageResponseJson(res);
+  }, { deadlineMs: 60_000 });
 
   const sections = useMemo(() => {
     const base = buildProviderWorkspace(hideRedundantChatGptForwardProviders(providers));
@@ -180,83 +205,79 @@ export default function ProviderWorkspaceShell({
   }, [providers, activeAccountNeedsReauth]);
 
   const retryModels = useCallback(() => {
+    setModelsLoading(true);
+    setModelsLoadFailed(false);
     setModelsLoadEpoch(epoch => epoch + 1);
   }, []);
+  const modelVisibility = useProviderModelVisibility(apiBase, {
+    rows: modelSnapshot?.rows ?? null, selected: modelSnapshot?.selection.selected ?? null,
+    revision: modelRevision, ready: modelRowsReady, failed: modelsLoadFailed, retry: retryModels,
+  });
 
   useEffect(() => {
-    // Deferred load (matches Models/Usage/ClaudeCode): avoids synchronous setState
-    // inside the effect, per the react-hooks/set-state-in-effect lint gate.
     let cancelled = false;
+    const bounded = createBoundedFetch(60_000);
     const timeout = window.setTimeout(() => {
       setModelsLoading(true);
       void (async () => {
+        let succeeded = false;
         try {
-          const res = await fetch(`${apiBase}/api/selected-models`);
-          const data = await readJsonOrThrow(res);
+          // Adopt this pair together. The server does not promise a transaction across reads.
+          const [selection, rows] = await Promise.all([
+            fetch(`${apiBase}/api/selected-models`, { signal: bounded.signal })
+              .then(readJsonOrThrow).then(parseModelSelection),
+            fetch(`${apiBase}/api/models`, { signal: bounded.signal })
+              .then(readJsonOrThrow).then(parseModelInventory),
+          ]);
+          // Fetch /api/providers after discovery has run inside /api/selected-models + /api/models,
+          // and commit it in the same revision-bound snapshot so discovery status can never lag or
+          // survive a later refresh pass.
+          const discovery = fetchDiscovery
+            ? await fetch(`${apiBase}/api/providers`, { signal: bounded.signal })
+                .then(readJsonOrThrow).then(parseProviderDiscoveryMap)
+            : undefined;
           if (cancelled) return;
-          setModelCounts(countAvailableModels(data));
-          setAvailableModels(parseAvailableModels(data));
-          setLiveModelCounts(parseLiveModelCounts(data));
-          setSelectedModels(parseSelectedModels(data));
+          setModelSnapshot({ revision: modelRevision, selection, rows, ...(discovery ? { discovery } : {}) });
           setModelsLoadFailed(false);
+          succeeded = true;
         } catch {
           if (cancelled) return;
           setModelsLoadFailed(true);
         } finally {
-          if (!cancelled) setModelsLoading(false);
+          bounded.controller.abort();
+          bounded.clear();
+          if (!cancelled) { setModelsLoading(false); modelsSettled.current?.(succeeded); }
         }
       })();
     }, 0);
     return () => {
       cancelled = true;
       window.clearTimeout(timeout);
+      bounded.controller.abort();
+      bounded.clear();
     };
-  }, [apiBase, modelsRefreshToken, modelsLoadEpoch]);
+  }, [apiBase, fetchDiscovery, modelRevision]);
 
   useEffect(() => {
     let cancelled = false;
     const timeout = window.setTimeout(() => {
-      // Keep last-good paint when sessionStorage already seeded — don't flash loading skeletons.
-      // Read inside the effect (keyed by usageCacheKey) so the seed check stays correct without
-      // closing over an unstable cachedUsage render value.
-      if (!readSessionListCache(usageCacheKey)) setUsageLoading(true);
-      void fetch(`${apiBase}/api/usage?range=30d`)
-        .then(r => readJsonIfOk<{
-          providers?: Array<{ provider: string; requests: number; totalTokens?: number }>;
-          models?: Array<{ provider: string; model: string; resolvedModel?: string; requests: number; totalTokens: number; inputTokens: number; outputTokens: number; shareRatio: number; estimatedCostUsd?: number }>;
-        }>(r))
-        .then((data) => {
-          if (cancelled || !data) return;
-          const byProvider: Record<string, ProviderUsageTotals> = {};
-          for (const p of data.providers ?? []) byProvider[p.provider] = { requests: p.requests, totalTokens: p.totalTokens };
-          setUsageTotals(byProvider);
-          // Group model rows by provider
-          const byProviderModels: Record<string, ProviderModelUsageRow[]> = {};
-          for (const m of data.models ?? []) {
-            const key = m.provider;
-            if (!byProviderModels[key]) byProviderModels[key] = [];
-            byProviderModels[key].push({
-              model: m.model,
-              ...(m.resolvedModel ? { resolvedModel: m.resolvedModel } : {}),
-              requests: m.requests,
-              totalTokens: m.totalTokens,
-              inputTokens: m.inputTokens,
-              outputTokens: m.outputTokens,
-              shareRatio: m.shareRatio,
-              ...(m.estimatedCostUsd !== undefined ? { estimatedCostUsd: m.estimatedCostUsd } : {}),
-            });
-          }
-          setUsageModels(byProviderModels);
-          writeSessionListCache(usageCacheKey, { totals: byProvider, models: byProviderModels });
-        })
-        .catch(() => {})
-        .finally(() => { if (!cancelled) setUsageLoading(false); });
+      const data = usageResource.data as { providers?: Array<{ provider: string; requests: number; totalTokens?: number }>; models?: Array<ProviderModelUsageRow & { provider: string }> } | undefined;
+      if (cancelled) return;
+      if (!data) {
+        if (usageResource.loading) setUsageLoading(!readSessionListCache(usageCacheKey));
+        return;
+      }
+      const byProvider = buildProviderUsageTotals(data.providers ?? []);
+      setUsageTotals(byProvider);
+      const byProviderModels = buildProviderModelUsage(data.models ?? [], byProvider);
+      setUsageModels(byProviderModels);
+      const metadata = readUsageMetadata(data);
+      setUsageMetadata(metadata);
+      writeSessionListCache(usageCacheKey, { totals: byProvider, models: byProviderModels, ...metadata });
+      setUsageLoading(false);
     }, 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeout);
-    };
-  }, [apiBase, usageCacheKey]);
+    return () => { cancelled = true; window.clearTimeout(timeout); };
+  }, [apiBase, usageCacheKey, usageResource.data, usageResource.loading]);
 
   useEffect(() => {
     let cancelled = false;
@@ -266,14 +287,25 @@ export default function ProviderWorkspaceShell({
       // A forced bump means a mutation just changed the answer, so the server's TTL has to
       // be bypassed. The old derived-key effect always read the cached view, which is why a
       // switch could leave the bars showing the previous account's quota.
-      void fetch(`${apiBase}/api/provider-quotas${quotaForceRefresh ? "?refresh=1" : ""}`)
-        .then(r => readJsonIfOk<{ reports?: Array<{ provider: string; label?: string; source?: string; updatedAt?: number; quota?: unknown; aggregation?: unknown }> }>(r))
+      const bounded = createBoundedFetch(20_000);
+      abortRead = () => { bounded.controller.abort(); bounded.clear(); };
+      void fetch(`${apiBase}/api/provider-quotas${quotaForceRefresh ? "?refresh=1" : ""}`, { signal: bounded.signal })
+        .then(r => readJsonIfOk<{ reports?: Array<{ provider: string; label?: string; source?: string; updatedAt?: number; quota?: unknown; observed?: boolean; aggregation?: unknown }> }>(r))
         .then((data) => {
-          if (cancelled || !data) return;
+          if (cancelled) return;
+          // `readJsonIfOk` resolves undefined on a non-OK response rather than rejecting.
+          // That is a FAILED refresh, and it must be reported: returning silently here
+          // would leave an operator's button spinning until the component unmounted.
+          if (!data) {
+            if (quotaForceRefresh) onQuotaRefreshSettled?.(false, quotaRefreshEpoch);
+            return;
+          }
           // A successful endpoint response is authoritative, including an empty report list.
           const next = freshQuotaReportsFromResponse(data.reports);
           setQuotaReports(next);
           writeSessionListCache(quotasCacheKey, next);
+          // Report only for a forced read: an ordinary revalidation has no operator waiting on it.
+          if (quotaForceRefresh) onQuotaRefreshSettled?.(true, quotaRefreshEpoch);
         })
         .catch(() => {
           if (cancelled) return;
@@ -283,15 +315,18 @@ export default function ProviderWorkspaceShell({
             writeSessionListCache(quotasCacheKey, next);
             return next;
           });
+          if (quotaForceRefresh) onQuotaRefreshSettled?.(false, quotaRefreshEpoch);
         })
-        .finally(() => { if (!cancelled) setQuotasLoading(false); });
+        .finally(() => { bounded.clear(); if (!cancelled) setQuotasLoading(false); });
     }, 0);
+    let abortRead: (() => void) | undefined;
     return () => {
       cancelled = true;
       window.clearTimeout(timeout);
+      abortRead?.();
     };
     // Keyed on the explicit revision: account arrival is silent, real mutations re-read.
-  }, [apiBase, quotaRefreshEpoch, quotaForceRefresh, quotasCacheKey]);
+  }, [apiBase, quotaRefreshEpoch, quotaForceRefresh, quotasCacheKey, onQuotaRefreshSettled]);
 
   useEffect(() => {
     if (!filterOpen) return;
@@ -308,7 +343,7 @@ export default function ProviderWorkspaceShell({
   }, [filterOpen]);
 
   const allItems = useMemo(
-    () => [...sections.ready, ...sections.needsSetup, ...sections.disabled],
+    () => [...sections.ready, ...sections.needsSetup, ...sections.unverified, ...sections.disabled],
     [sections],
   );
   const freeCount = useMemo(() => allItems.filter(isFreeProvider).length, [allItems]);
@@ -335,18 +370,19 @@ export default function ProviderWorkspaceShell({
     return {
       ready: statusFilter.ready ? byQueryAndFacets(sections.ready) : [],
       needsSetup: statusFilter.needsSetup ? byQueryAndFacets(sections.needsSetup) : [],
+      unverified: statusFilter.unverified ? byQueryAndFacets(sections.unverified) : [],
       disabled: statusFilter.disabled ? byQueryAndFacets(sections.disabled) : [],
     };
   }, [sections, search, statusFilter, pricingFilter, typeFilter, sortMode]);
 
   const filterActive =
-    !statusFilter.ready || !statusFilter.needsSetup || !statusFilter.disabled
+    !statusFilter.ready || !statusFilter.needsSetup || !statusFilter.unverified || !statusFilter.disabled
     || !pricingFilter.free || !pricingFilter.paid
     || !typeFilter.cloud || !typeFilter.local || !typeFilter.selfHosted || !typeFilter.login
     || sortMode !== "az";
 
   const resetFilters = () => {
-    setStatusFilter({ ready: true, needsSetup: true, disabled: true });
+    setStatusFilter({ ready: true, needsSetup: true, unverified: true, disabled: true });
     setPricingFilter({ free: true, paid: true });
     setTypeFilter({ cloud: true, local: true, selfHosted: true, login: true });
     setSortMode("az");
@@ -377,11 +413,13 @@ export default function ProviderWorkspaceShell({
   const statusFilterOptions = [
     { key: "ready" as const, label: t("pws.status.ready"), count: sections.ready.length },
     { key: "needsSetup" as const, label: t("pws.status.needsSetup"), count: sections.needsSetup.length },
+    { key: "unverified" as const, label: t("pws.vertexUnverified"), count: sections.unverified.length },
     { key: "disabled" as const, label: t("prov.disabledBadge"), count: sections.disabled.length },
   ];
   const railGroups = [
     { id: "ready", label: t("pws.status.ready"), count: filteredSections.ready.length, ariaLabel: t("pws.groupReady", { count: filteredSections.ready.length }), items: filteredSections.ready },
     { id: "needs-setup", label: t("pws.status.needsSetup"), count: filteredSections.needsSetup.length, ariaLabel: t("pws.groupNeedsSetup", { count: filteredSections.needsSetup.length }), items: filteredSections.needsSetup },
+    { id: "unverified", label: t("pws.vertexUnverified"), count: filteredSections.unverified.length, ariaLabel: `${t("pws.vertexUnverified")} (${filteredSections.unverified.length})`, items: filteredSections.unverified },
     { id: "disabled", label: t("prov.disabledBadge"), count: filteredSections.disabled.length, ariaLabel: t("pws.groupDisabled", { count: filteredSections.disabled.length }), items: filteredSections.disabled },
   ];
   const visibleRailNames = railGroups.flatMap(group => group.items.map(item => item.name));
@@ -529,7 +567,7 @@ export default function ProviderWorkspaceShell({
                       item={item}
                       selected={selectedName === item.name}
                       tabbable={railTabbableName === item.name}
-                      modelCount={modelCounts[item.name]}
+                      modelCount={modelSnapshot ? (Object.hasOwn(modelCounts, item.name) ? modelCounts[item.name] : 0) : undefined}
                       isDefault={defaultProvider === item.name}
                       showConfigId={duplicateDisplayNames.has(formatProviderDisplayName(item.name, t))}
                       onClick={() => onSelect(item.name)}
@@ -564,25 +602,36 @@ export default function ProviderWorkspaceShell({
         </div>
         </aside>
         <main className="pws-main" aria-label={t("pws.workspaceMainAria")}>
+        {!jsonEditor?.open && <UsageIncompleteNotice data={usageMetadata} />}
         {jsonEditor?.open ? (
           <ProviderJsonEditor
             editor={jsonEditor}
             providerName={t("nav.providers")}
+            targetLabel={targetLabel ?? providerDraftTargetLabel(apiBase)}
             saving={jsonSaving}
             onSave={() => { void jsonEditor.onSave(); }}
           />
         ) : selectedItem ? (
-          detail?.(selectedItem, {
+          detail?.(
+            modelRowsReady && selectedItem.discovery === undefined && modelSnapshot?.discovery?.[selectedItem.name]
+              ? { ...selectedItem, discovery: modelSnapshot.discovery[selectedItem.name] }
+              : selectedItem,
+            {
             usageTotals: usageTotals[selectedItem.name],
             modelUsage: usageModels[selectedItem.name],
             quotaReport: quotaReports[selectedItem.name],
-            availableModels: availableModels[selectedItem.name] ?? [],
-            hasLiveModels: (liveModelCounts[selectedItem.name] ?? 0) > 0,
-            selectedModels: selectedModels[selectedItem.name] ?? [],
-            modelsLoading,
+            availableModels: modelSnapshot?.selection.available[selectedItem.name] ?? [],
+            hasLiveModels: (modelSnapshot?.selection.liveModelCounts[selectedItem.name] ?? 0) > 0,
+            selectedModels: modelSnapshot?.selection.selected[selectedItem.name] ?? [],
+            modelRows: modelSnapshot?.rows.filter(row => row.provider === selectedItem.name) ?? null,
+            modelRevision,
+            modelRowsReady,
+            modelsLoading: modelsLoading || (!modelRowsReady && !modelsLoadFailed),
             modelsLoadFailed,
             onRetryModels: retryModels,
-          }) ?? (
+            modelVisibility,
+          },
+          ) ?? (
             <div className="pws-detail-placeholder">
               <h3>{formatProviderDisplayName(selectedItem.name, t)}</h3>
               <p className="muted">{t("pws.detailComingSoon")}</p>
@@ -600,6 +649,7 @@ export default function ProviderWorkspaceShell({
             quotasLoading={quotasLoading}
             onSelectProvider={(name) => onSelect(name)}
             onEditConfig={onEditConfig}
+            {...(onRefreshAllQuotas ? { onRefreshAllQuotas } : {})}
           />
         )}
         </main>

@@ -30,13 +30,21 @@
 }
 
 /* Revalidation shell: keeps the workspace body stable while aria-busy and an
-   sr-only status span announce in-flight refreshes to assistive tech. */
+   sr-only status span announce in-flight refreshes to assistive tech.
+   Suggested combos and their notices render above the workspace grid, which keeps
+   the body's full height. The body scrolls, so whatever sits above the grid scrolls
+   out of the way and the grid's lower part (the Save / Remove bar) stays reachable. */
 .combos-workspace-shell-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
+}
+
+.combos-workspace-shell-body > .combos-workspace-root {
+  flex: 0 0 auto;
 }
 
 .combos-workspace-rail {
@@ -66,6 +74,11 @@
   font-weight: 600;
   color: var(--text);
 }
+
+.combos-workspace-rail-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.combos-workspace-rail-heading .combos-workspace-rail-count { padding: 0 6px; border-radius: var(--radius-pill); background: var(--raised); }
+.combos-workspace-rail-empty { padding: 12px 16px; color: var(--muted); font-size: var(--text-label); }
+.combos-workspace-rail-empty p { margin: 4px 0 0; }
 
 .combos-workspace-rail-count {
   font-family: var(--mono);
@@ -208,6 +221,7 @@
   margin: 0;
   min-width: 0;
 }
+.combos-workspace-detail-title--label { font-family: var(--font-ui); }
 
 .combos-workspace-detail-actions {
   margin-left: auto;
@@ -256,6 +270,131 @@
   flex-direction: column;
   gap: 16px;
   max-width: 720px;
+}
+
+.jev-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.jev-stats-toolbar,
+.jev-stats-facts,
+.jev-stats-gates {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.jev-stats-toolbar {
+  justify-content: space-between;
+}
+
+.jev-stats-ranges {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+
+.jev-stats-ranges .btn {
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 10px;
+  border: none;
+  border-radius: var(--radius-pill);
+}
+
+.jev-stats-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.jev-stats-cards .stat {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.jev-stats-facts {
+  color: var(--muted);
+  font-size: var(--text-caption);
+}
+
+.jev-stats-facts span:not(:last-child)::after {
+  content: "·";
+  margin-left: 8px;
+  color: var(--faint);
+}
+
+.jev-stats-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+}
+
+.jev-stats-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font-size: var(--text-caption);
+}
+
+.jev-stats-table th,
+.jev-stats-table td {
+  padding: 9px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.jev-stats-table th {
+  color: var(--muted);
+  font-weight: 600;
+  background: var(--surface);
+}
+
+.jev-stats-table tr:last-child td {
+  border-bottom: none;
+}
+
+.jev-stats-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.jev-stats-cell-note {
+  display: block;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.jev-stats-empty {
+  padding: 28px 20px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+}
+
+.jev-stats-empty h3,
+.jev-stats-empty p,
+.jev-stats-footnote {
+  margin: 0;
+}
+
+@media (max-width: 720px) {
+  .jev-stats-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 .cwi-search-row {
@@ -322,21 +461,107 @@
   overflow-wrap: anywhere;
 }
 
-.cwi-target-list {
+.cwi-capabilities {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--raised);
 }
 
-.cwi-target-row {
-  display: grid;
-  grid-template-columns: 28px auto minmax(0, 1fr) minmax(0, 1.2fr) 4.5rem auto;
-  gap: 8px;
+.cwi-capability-row {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
-.cwi-target-row--failover {
-  grid-template-columns: 28px auto minmax(0, 1fr) minmax(0, 1.2fr) auto;
+.cwi-capability-label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.cwi-capability-hint {
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+
+/* Requests still continue without the images, so this is a warning (amber), not a failure. */
+.cwi-capability-hint--warn {
+  color: var(--amber);
+}
+
+
+.cwi-jev-target-meta {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-left: 72px;
+  font-size: var(--text-label);
+}
+
+.cwi-jev-efforts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.cwi-jev-efforts legend {
+  float: left;
+  margin: 2px 2px 0 0;
+  color: var(--muted);
+}
+
+/* Decision method: a fieldset for grouping semantics, laid out like any other .cwi-field. */
+.cwi-jev-decision {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.cwi-jev-decision > legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+
+.cwi-jev-decision .segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cwi-jev-decision > p:empty {
+  display: none;
+}
+
+.cwi-jev-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.cwi-jev-effort:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.cwi-jev-quick-action {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 0 12px 12px;
+  font-size: var(--text-label);
 }
 
 .cwi-target-row--dragging {
@@ -372,27 +597,52 @@
   cursor: grabbing;
 }
 
-.cwi-target-reorder {
+.cwi-quota-badge {
   display: inline-flex;
-  flex-direction: column;
-  gap: 0;
-  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  color: var(--muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
-.cwi-target-reorder .btn {
-  min-width: 0;
-  padding: 2px 4px;
-  line-height: 1;
+.cwi-quota-badge--available {
+  border-color: color-mix(in srgb, var(--green) 36%, var(--border));
+  background: var(--green-soft);
+  color: var(--green);
 }
 
-.cwi-target-actions {
-  display: flex;
-  gap: 2px;
-  flex-shrink: 0;
+.cwi-quota-badge--exhausted {
+  border-color: color-mix(in srgb, var(--red) 36%, var(--border));
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.cwi-quota-banner {
+  max-width: 720px;
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--red) 36%, var(--border));
+  border-radius: var(--radius-sm);
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: var(--text-control);
+  font-weight: 550;
+  line-height: 1.4;
 }
 
 .cwi-strategy-seg {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
+  width: fit-content;
+  max-width: 100%;
   border-radius: var(--radius-pill);
   background: var(--surface-soft, var(--raised));
   padding: 3px;
@@ -401,7 +651,11 @@
 
 .cwi-strategy-seg .btn {
   border-radius: var(--radius-pill);
+  flex: 0 0 auto;
   min-width: 88px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   padding: 5px 12px;
   border: none;
 }
@@ -431,8 +685,7 @@
   margin-bottom: 4px;
 }
 
-.cwi-field .input,
-.cwi-field select.input {
+.cwi-field .input {
   width: 100%;
 }
 
@@ -489,15 +742,18 @@
     border-bottom: 1px solid var(--border);
   }
 
-  .cwi-target-row,
-  .cwi-target-row--failover {
-    grid-template-columns: 28px auto 1fr auto;
+  .combos-workspace-root--empty { grid-template-rows: auto 1fr; }
+  .combos-workspace-root--empty .combos-workspace-rail { height: auto; }
+  .combos-workspace-root--empty .combos-workspace-rail-list { flex: 0 0 auto; }
+
+  .cwi-capability-row {
+    align-items: flex-start;
   }
 
-  .cwi-target-row > .input:nth-child(3),
-  .cwi-target-row > .input:nth-child(4) {
-    grid-column: 3 / -1;
+  .cwi-jev-target-meta {
+    padding-left: 0;
   }
+
 }
 
 /* Narrow compatibility for pwi-* classes consumed by ComboWorkspace only. */

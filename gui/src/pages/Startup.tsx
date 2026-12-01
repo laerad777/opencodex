@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconRefresh } from "../icons";
 import { type TFn, useI18n } from "../i18n/shared";
-import { navigateHash } from "../hash-routing";
 import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
-import { Notice } from "../ui";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
+import { Button } from "@/components/ui-v2/button";
+import { cn } from "@/lib/utils";
+import { Banner, CopyButton, PageHeader } from "../components/v2-startup/primitives";
+import { startupPresentation } from "../startup-health-ui";
+import { useStartupDesktopFocus } from "./startup-desktop-focus";
 import {
-  StartupDetailsSection,
   StartupHeroSection,
+  StartupOptionsSection,
   StartupRecoverySection,
-  StartupTraySection,
+  StartupTrayCard,
 } from "./startup-sections";
 import {
   isTrayStatusData,
@@ -70,7 +73,7 @@ function deriveCodexRuntimeNotice(
   return { warning: null, fix: null };
 }
 
-export default function Startup({ apiBase }: { apiBase: string }) {
+export default function Startup({ apiBase, machineApiBase = apiBase, connected = false }: { apiBase: string; machineApiBase?: string; connected?: boolean }) {
   const { t } = useI18n();
   const cacheKey = `${STARTUP_PAGE_CACHE_PREFIX}${apiBase}`;
   const cached = useMemo(() => readSessionListCache<StartupPageCache>(cacheKey), [cacheKey]);
@@ -88,8 +91,41 @@ export default function Startup({ apiBase }: { apiBase: string }) {
   /** True while settings (runtime notice) are still in flight — reserves notice slot height. */
   const [runtimeNoticePending, setRuntimeNoticePending] = useState(() => !cached?.data);
   const paintedRef = useRef(Boolean(cached?.data));
+  const secondaryGenerationRef = useRef(0);
+  const [machineShim, setMachineShim] = useState<{ installed?: boolean; healthy?: boolean } | null>(null);
+  const [machineBusy, setMachineBusy] = useState(false);
+
+  useEffect(() => {
+    if (!connected) return;
+    const controller = new AbortController();
+    void fetch(`${machineApiBase}/api/machine/shim`, { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(value => { if (!controller.signal.aborted) setMachineShim(value); })
+      .catch(() => { if (!controller.signal.aborted) setMachineShim(null); });
+    return () => controller.abort();
+  }, [connected, machineApiBase]);
+
+  const runMachineShim = async (action: "install" | "repair" | "uninstall") => {
+    setMachineBusy(true);
+    try {
+      const response = await fetch(`${machineApiBase}/api/machine/shim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      if (response.ok) {
+        const value = await response.json() as { shim?: { installed?: boolean; healthy?: boolean } };
+        setMachineShim(value.shim ?? null);
+      }
+    } finally { setMachineBusy(false); }
+  };
+
+  useEffect(() => () => {
+    secondaryGenerationRef.current += 1;
+  }, [apiBase]);
 
   const fetchStartup = useCallback(async (signal: AbortSignal): Promise<StartupHealthData> => {
+    const secondaryGeneration = ++secondaryGenerationRef.current;
     const keepSecondary = paintedRef.current;
     // Keep prior notice/tray visible on revalidation; only reserve empty slots on first paint.
     if (!keepSecondary) {
@@ -128,7 +164,8 @@ export default function Startup({ apiBase }: { apiBase: string }) {
           // serviceViable, not installed-and-running: a stale or conflicting
           // service can be both while the page still reports it unhealthy.
           ? next.serviceViable
-          : next.shimInstalled && next.shimHealthy;
+          // An activation-pending shim is installed; only the user's shell can finish it.
+          : next.shimInstalled && (next.shimHealthy || next.shimActivationPending === true);
         return satisfied ? null : current;
       });
       paintedRef.current = true;
@@ -154,7 +191,7 @@ export default function Startup({ apiBase }: { apiBase: string }) {
       // Health drives the main page, so publish it before the lower-priority settings/tray
       // requests finish. Their result updates the existing reserved slots independently.
       void Promise.all([settingsPromise, trayPromise]).then(([settings, trayResult]) => {
-        if (signal.aborted) return;
+        if (signal.aborted || secondaryGeneration !== secondaryGenerationRef.current) return;
         const nextTray = next.platform === "win32" ? trayResult.tray : null;
         if (next.platform === "win32") {
           setTray(nextTray);
@@ -216,6 +253,8 @@ export default function Startup({ apiBase }: { apiBase: string }) {
   // warm revisits where `data` is already seeded from session cache.
   const loading = loadState.refreshing;
   const failed = Boolean(data?.diagnosticStale) || loadState.showError;
+  const unverified = data !== null && startupPresentation(data, failed) === "unverified";
+  useStartupDesktopFocus(Boolean(data?.desktop));
 
   useEffect(() => {
     if (!data?.diagnosticStale) return;
@@ -282,78 +321,75 @@ export default function Startup({ apiBase }: { apiBase: string }) {
   };
 
   return (
-    <>
-      <div className="page-head">
-        <div>
-          <h2>{t("startup.title")}</h2>
-          <p className="page-sub startup-page-sub">{t("startup.subtitle")}</p>
-        </div>
-        <div className="startup-page-head-actions">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigateHash("dashboard")}>
-            {t("startup.backToDashboard")}
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => refresh()} disabled={loading}>
-            <IconRefresh /> {t("startup.refresh")}
-          </button>
-        </div>
-      </div>
+    <div className="startup-page flex min-w-0 flex-col gap-5 font-sans text-fg">
+      {/* The back button duplicated the sidebar; the explanatory sentence lives behind the hero's "?". */}
+      <PageHeader title={t("startup.title")} actions={(
+        <Button variant="ghost" size="sm" onClick={() => refresh()} disabled={loading}>
+          <IconRefresh /> {t("startup.refresh")}
+        </Button>
+      )} />
+
+      {connected && (
+        <Banner tone={machineShim?.healthy ? "ok" : "warn"} className="startup-machine" action={(
+          <>
+            <Button variant="outline" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("repair")}>{t("connection.machine.repairShim")}</Button>
+            {machineShim?.installed && <Button variant="ghost" size="sm" disabled={machineBusy} onClick={() => void runMachineShim("uninstall")}>{t("connection.machine.removeShim")}</Button>}
+          </>
+        )}>
+          <strong className="font-semibold">{t("connection.machine.title")}</strong>{" "}
+          <span className="text-fg-muted">{machineShim?.healthy ? t("connection.machine.shimHealthy") : t("connection.machine.shimNeedsAttention")}</span>
+        </Banner>
+      )}
 
       {loadState.showSkeleton && !data ? (
         <DataSurfaceSkeleton label={t("startup.loading")} rows={5} />
       ) : loadState.kind === "failed-cold" ? (
-        <div className="startup-page-notice">
-          <Notice tone="err">{loadState.error instanceof Error ? loadState.error.message : t("startup.error")}</Notice>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => refresh()}>{t("common.retry")}</button>
-        </div>
+        <Banner tone="err" action={<Button variant="outline" size="sm" onClick={() => refresh()}>{t("common.retry")}</Button>}>
+          {loadState.error instanceof Error ? loadState.error.message : t("startup.error")}
+        </Banner>
       ) : data ? (
         <>
-          {loadState.showError && <Notice tone="err">{t("startup.error")}</Notice>}
-          {failed && (
-            <div className="notice notice-warn startup-page-notice" role="alert">
-              {t("startup.staleData")}
-            </div>
-          )}
+          {loadState.showError && !unverified && <Banner tone="err">{t("startup.error")}</Banner>}
+          {failed && !unverified && <Banner tone="warn" role="alert">{t("startup.staleData")}</Banner>}
           {(runtimeNoticePending || codexRuntimeWarning) && (
             <div
-              className={`startup-runtime-notice-slot${runtimeNoticePending && !codexRuntimeWarning ? " startup-runtime-notice-slot--pending" : ""}`}
+              className={cn("startup-runtime-slot", runtimeNoticePending && !codexRuntimeWarning && "min-h-[60px]")}
               aria-hidden={runtimeNoticePending && !codexRuntimeWarning ? true : undefined}
             >
               {codexRuntimeWarning && (
-                <div className="notice notice-warn startup-page-notice startup-runtime-notice" role="status">
-                  <p className="startup-runtime-notice__text">{codexRuntimeWarning}</p>
+                <Banner tone="warn" className="startup-runtime-notice">
+                  <p className="m-0">{codexRuntimeWarning}</p>
                   {codexRuntimeFix && (
-                    <div className="startup-runtime-notice__fix">
-                      <code>{codexRuntimeFix}</code>
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => void copyCommand(codexRuntimeFix)}>
-                        {copied === codexRuntimeFix ? t("startup.copied") : t("startup.copy")}
-                      </button>
+                    <div className="mt-2 flex items-center gap-2 rounded-[8px] bg-bg py-1 pr-1 pl-3 ring-1 ring-line">
+                      <code className="min-w-0 flex-1 font-mono text-[12.5px] text-fg-muted [overflow-wrap:anywhere]">{codexRuntimeFix}</code>
+                      <CopyButton copied={copied === codexRuntimeFix} onCopy={() => void copyCommand(codexRuntimeFix)} />
                     </div>
                   )}
-                </div>
+                </Banner>
               )}
             </div>
           )}
           <StartupHeroSection failed={failed} data={data} />
-          <StartupDetailsSection
+          <StartupOptionsSection
             data={data}
             failed={failed}
             loading={loading}
             installBusy={installBusy}
             installResult={installResult}
             onInstall={(action, opts) => { void runInstallAction(action, opts); }}
+            tray={data.platform === "win32" ? (
+              <StartupTrayCard
+                tray={tray}
+                trayLoading={trayLoading}
+                trayError={trayError}
+                trayBusy={trayBusy}
+                onTrayAction={(action) => { void runTrayAction(action); }}
+              />
+            ) : null}
           />
-          {data.platform === "win32" && (
-            <StartupTraySection
-              tray={tray}
-              trayLoading={trayLoading}
-              trayError={trayError}
-              trayBusy={trayBusy}
-              onTrayAction={(action) => { void runTrayAction(action); }}
-            />
-          )}
           <StartupRecoverySection data={data} copied={copied} onCopy={(command) => { void copyCommand(command); }} />
         </>
       ) : null}
-    </>
+    </div>
   );
 }

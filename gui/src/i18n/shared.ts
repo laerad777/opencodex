@@ -6,11 +6,16 @@ export { DICTS, localeDisplayName, type Locale, type TKey };
 export const LOCALES: { code: Locale; htmlLang: string }[] = [
   { code: "en", htmlLang: "en" },
   { code: "de", htmlLang: "de" },
+  { code: "fr", htmlLang: "fr" },
   { code: "ko", htmlLang: "ko" },
   { code: "zh", htmlLang: "zh-CN" },
+  { code: "zh-TW", htmlLang: "zh-TW" },
   { code: "ru", htmlLang: "ru" },
   { code: "ja", htmlLang: "ja" },
   { code: "tr", htmlLang: "tr" },
+  { code: "vi", htmlLang: "vi" },
+  { code: "pt", htmlLang: "pt-BR" },
+  { code: "es", htmlLang: "es" },
 ];
 
 const LANG_KEY = "ocx-lang";
@@ -20,15 +25,31 @@ let activeLocale: Locale | null = null;
 export function detectInitial(): Locale {
   try {
     const stored = localStorage.getItem(LANG_KEY);
-    if (stored === "en" || stored === "de" || stored === "ko" || stored === "zh" || stored === "ru" || stored === "ja" || stored === "tr") return stored;
+    const saved = LOCALES.find(locale => locale.code === stored);
+    if (saved) return saved.code;
   } catch { /* ignore */ }
   const nav = typeof navigator !== "undefined" && navigator?.language ? navigator.language.toLowerCase() : "en";
   if (nav.startsWith("de")) return "de";
+  if (nav.startsWith("fr")) return "fr";
   if (nav.startsWith("ko")) return "ko";
-  if (nav.startsWith("zh")) return "zh";
+  if (nav.startsWith("zh")) {
+    // zh-TW / zh-HK / zh-MO / zh-Hant → Traditional; everything else → Simplified.
+    if (
+      nav.includes("tw") ||
+      nav.includes("hk") ||
+      nav.includes("mo") ||
+      nav.includes("hant")
+    ) {
+      return "zh-TW";
+    }
+    return "zh";
+  }
   if (nav.startsWith("ru")) return "ru";
   if (nav.startsWith("ja")) return "ja";
   if (nav.startsWith("tr")) return "tr";
+  if (nav.startsWith("vi")) return "vi";
+  if (nav.startsWith("pt")) return "pt";
+  if (/^es(?:-|$)/.test(nav)) return "es";
   return "en";
 }
 

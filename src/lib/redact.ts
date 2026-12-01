@@ -1,6 +1,22 @@
-export const REDACTED_SECRET = "[REDACTED]";
+import { foldForMatching } from "./redact-folding";
 
-const SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|cookie|set-cookie|set-cookie2|api[-_]?key|x-api-key|x-goog-api-key|x-amz-security-token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|client[-_]?secret|password|profile[-_]?arn)$/i;
+export const REDACTED_SECRET = "[REDACTED]";
+const HUB_RELAY_TOKEN_PATTERN = /ocx_hub_relay_[A-Za-z0-9_-]{43}/g;
+
+// Minted management, dashboard, catalog-read, device/pairing, data-plane and Remote Workspace credential values.
+// Match inside quoted strings and identifiers as well as standalone tokens.
+export const OPEN_CODEX_CREDENTIAL_PATTERN = /ocx_(?:(?:admin|session|device|proof|pair|catalog)_[A-Za-z0-9_-]{43}|data_[0-9a-f]{40})|ocxrw_[A-Za-z0-9_-]{43}/g;
+
+export function redactOpenCodexCredentials(value: string): string {
+  return value.replace(OPEN_CODEX_CREDENTIAL_PATTERN, REDACTED_SECRET);
+}
+
+/**
+ * Credential-bearing header/field names. Exported for transports that must refuse to send
+ * credentials over an unsafe channel (e.g. plaintext non-loopback HTTP) rather than
+ * re-deriving a narrower local list.
+ */
+export const SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|cookie|set-cookie|set-cookie2|api[-_]?key|x-api-key|x-opencodex-api-key|x-goog-api-key|x-amz-security-token|x-dsh-auth-token|x-openai-agent-assertion|copilot[-_]?session[-_]?token|session[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|client[-_]?secret|password|profile[-_]?arn|exa[-_]?api[-_]?key)$/i;
 
 /**
  * Colon-labelled credential headers echoed back inside an error body
@@ -33,81 +49,11 @@ const SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|cookie|set-
 // Every letter position also accepts \u0001, the placeholder the fold emits for
 // an unresolved HTML named reference: `author&ii;zation` is the label with one
 // character we cannot name, and that is still the label.
-const CREDENTIAL_HEADER_LABEL_RAW = "x-api-key|x-goog-api-key|x-amz-security-token|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|client[_-]?secret|clientSecret|authorization|proxy-authorization|cookie|set-cookie|password|secret|token";
+const CREDENTIAL_HEADER_LABEL_RAW = "copilot[_-]?session[_-]?token|session[_-]?token|sessionToken|x-openai-agent-assertion|x-api-key|x-opencodex-api-key|x-goog-api-key|x-amz-security-token|x-dsh-auth-token|api[_-]?key|apiKey|exa[_-]?api[_-]?key|exaApiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|id[_-]?token|client[_-]?secret|clientSecret|authorization|proxy-authorization|cookie|set-cookie|password|secret|token";
 
 const CREDENTIAL_HEADER_LABEL = CREDENTIAL_HEADER_LABEL_RAW
   .replace(/(?<![\[\\])([A-Za-z])(?![\]\-])/g, "[$1\u0001]");
 
-/**
- * Characters that render as a colon separator. Folded to `:` in the matching
- * view so a look-alike cannot hide a header from the label pattern.
- */
-const COLON_CONFUSABLES = new Set([
-  "\uFF1A", "\uFE55", "\uFE13", "\uA789", "\u02D0", "\u2236",
-  "\u205A", "\u0589", "\u1361", "\u16EC", "\u1803", "\u2982", "\u2AF6", "\uFE30",
-]);
-
-/**
- * Characters dropped from the matching view: anything with no visible width
- * that could split a label into pieces the pattern no longer recognizes.
- * `\p{Default_Ignorable_Code_Point}` is the systematic answer — it covers the
- * zero-width set, the bidi isolates and marks, the Mongolian vowel separator,
- * and the variation selectors in one property instead of a list that review
- * keeps finding another member of. `\p{Cf}` and combining marks are folded too.
- */
-const INVISIBLE_FORMAT = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}\p{Me}]/u;
-
-/**
- * HTML named character references.
- *
- * A hand-picked list is a coverage promise nobody can keep — review found
- * `&ii;`, `&ee;`, and `&DifferentialD;` decoding to compatibility letters that
- * NFKD already maps onto `i`, `e`, and `d`, and the WHATWG table holds roughly
- * 2200 entries. Neither Bun nor Node exposes that table, and pulling in a
- * dependency to spell a header name is the wrong trade for this path.
- *
- * So names are not resolved at all. A named reference sitting inside a
- * credential label is folded to a single placeholder character of unknown
- * identity, and the label alternation accepts that placeholder wherever a
- * letter may appear. Every named entity is covered, present and future,
- * without claiming to know what any of them mean.
- */
-const NAMED_ENTITY_PLACEHOLDER = "\u0001";
-
-/**
- * The handful of named references that spell a SEPARATOR rather than a letter.
- * These have to resolve exactly, because the placeholder stands in for a letter
- * position and a separator is structure, not a character of the name.
- */
-const SEPARATOR_ENTITIES = new Map<string, string>([
-  ["colon", ":"], ["semi", ";"], ["equals", "="], ["quot", '"'], ["apos", "'"],
-  ["lt", "<"], ["gt", ">"], ["amp", "&"], ["sol", "/"], ["lowbar", "_"],
-  ["hyphen", "-"], ["dash", "-"], ["ndash", "-"], ["mdash", "-"], ["minus", "-"],
-  ["period", "."], ["comma", ","], ["num", "#"], ["nbsp", " "],
-]);
-
-/**
- * Latin look-alikes for the ASCII letters that appear in credential labels.
- * Cyrillic `а`/`е`, Greek `ο`, fullwidth forms and the mathematical alphabets
- * all render as the label to a human, so the matching view folds them back.
- * NFKD handles the width/font variants; this table covers the cross-script
- * homoglyphs NFKD deliberately leaves alone.
- */
-const LETTER_CONFUSABLES = new Map<string, string>([
-  // Cyrillic
-  ["\u0430", "a"], ["\u0435", "e"], ["\u043E", "o"], ["\u0440", "p"], ["\u0441", "c"],
-  ["\u0445", "x"], ["\u0443", "y"], ["\u04BB", "h"], ["\u0455", "s"], ["\u0456", "i"],
-  ["\u0458", "j"], ["\u043A", "k"], ["\u0442", "t"], ["\u0432", "b"], ["\u043C", "m"],
-  ["\u043D", "h"], ["\u0501", "d"], ["\u0503", "g"], ["\u051B", "q"], ["\u051D", "w"],
-  ["\u04CF", "l"], ["\u0261", "g"], ["\u04AB", "c"], ["\u04BD", "e"], ["\u0459", "k"],
-  // Greek
-  ["\u03B1", "a"], ["\u03BF", "o"], ["\u03C1", "p"], ["\u03BD", "v"], ["\u03BA", "k"],
-  ["\u03B5", "e"], ["\u03C4", "t"], ["\u03B9", "i"], ["\u03C5", "u"], ["\u03C7", "x"],
-  ["\u03B7", "n"], ["\u03BC", "u"], ["\u03C3", "o"], ["\u03B2", "b"], ["\u03B3", "y"],
-  // Latin extended / other
-  ["\u0131", "i"], ["\u0269", "i"], ["\u1D0F", "o"], ["\u0280", "r"], ["\u01BF", "p"],
-  ["\u0578", "n"], ["\u057D", "u"], ["\u0585", "o"], ["\u0581", "g"], ["\u2044", "/"],
-]);
 
 // `\b` is the wrong left boundary for a header name: it matches after a `-` or
 // `_`, so `not-authorization:` and `internal_token:` were treated as the
@@ -163,13 +109,6 @@ const OTHER_FRAMED_CREDENTIALS: Array<[RegExp, string]> = [
     ),
     "element",
   ],
-  [
-    new RegExp(
-      `(<[^\\S\\r\\n]*(?:[A-Za-z_][\\w.-]*:)?[A-Za-z_][\\w:.-]*)(?=[^>]*?(?<![\\w:.-])(?:name|key|id)[^\\S]*=[^\\S]*["']?(?:${CREDENTIAL_HEADER_LABEL})["']?(?=[\\s/>]))[\\s\\S]*`,
-      "gi",
-    ),
-    "element",
-  ],
   // Multipart part: everything from a credential-named part header to the end
   // of the input. Part-based, not line-based — a body can span lines and the
   // blank line is often missing in a malformed echo.
@@ -178,11 +117,13 @@ const OTHER_FRAMED_CREDENTIALS: Array<[RegExp, string]> = [
   // attacker-controlled text, so a body line starting `--not-the-boundary`
   // ended the mask and exposed everything after it. Consuming the remainder
   // costs trailing context in one framing and closes the bypass.
+  //
+  // Only the part-header name is a regex; the rest of the grammar
+  // (`[^\r\n]*\r?\n(?:\r?\n)?` then a non-empty body) is applied by
+  // maskMultipartOnce in one pass. As a single regex every candidate on a line
+  // without a terminator rescanned that line, quadratic in the input.
   [
-    new RegExp(
-      `(name=["']?(?:${CREDENTIAL_HEADER_LABEL})["']?[^\\r\\n]*\\r?\\n(?:\\r?\\n)?)([\\s\\S]+)`,
-      "gi",
-    ),
+    new RegExp(`name=["']?(?:${CREDENTIAL_HEADER_LABEL})["']?`, "gi"),
     "multipart",
   ],
 ];
@@ -199,29 +140,88 @@ const OTHER_FRAMED_CREDENTIALS: Array<[RegExp, string]> = [
 function maskOtherFramings(value: string): string {
   // Same union rule as the header pass: decoding may add coverage, never
   // remove it.
-  return maskOtherFramingsOnce(maskOtherFramingsOnce(value, true), false);
+  const decoded = maskOtherFramingsOnce(value, true);
+  const decodedXml = maskXmlIdentifyingAttribute(decoded, true);
+  const plain = maskOtherFramingsOnce(decodedXml, false);
+  return maskXmlIdentifyingAttribute(plain, false);
+}
+
+const XML_TAG_NAME = /<[^\S\r\n]*(?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w:.-]*/y;
+const XML_CREDENTIAL_ATTRIBUTE = new RegExp(
+  `(?<![\\w:.-])(?:name|key|id)[^\\S]*=[^\\S]*["']?(?:${CREDENTIAL_HEADER_LABEL})["']?(?=[\\s/>])`,
+  "i",
+);
+
+/** Find a tag terminator without treating a quoted attribute's `>` as syntax. */
+function findXmlTagClose(text: string, from: number): number {
+  let quote = "";
+  for (let index = from; index < text.length; index += 1) {
+    const character = text.charAt(index);
+    if (quote) {
+      if (character === quote) quote = "";
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ">") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/** Scan each tag once; a suffix-searching lookahead here makes unterminated tags quadratic. */
+function maskXmlIdentifyingAttribute(value: string, decodeEscapes: boolean): string {
+  const view = foldForMatching(value, decodeEscapes);
+  const { folded } = view;
+  let searchFrom = 0;
+  while (searchFrom < folded.length) {
+    const relativeStart = folded.indexOf("<", searchFrom);
+    if (relativeStart === -1) return value;
+    const tagStart = relativeStart;
+    XML_TAG_NAME.lastIndex = tagStart;
+    const tagName = XML_TAG_NAME.exec(folded);
+    if (!tagName) {
+      searchFrom = tagStart + 1;
+      continue;
+    }
+    const close = findXmlTagClose(folded, tagStart + tagName[0].length);
+    const tagEnd = close === -1 ? folded.length : close + 1;
+    const attributes = folded.slice(tagStart + tagName[0].length, tagEnd);
+    if (XML_CREDENTIAL_ATTRIBUTE.test(attributes)) {
+      const start = view.map[tagStart] ?? value.length;
+      const headEnd = view.map[tagStart + tagName[0].length] ?? value.length;
+      return value.slice(0, start) + value.slice(start, headEnd) + REDACTED_SECRET;
+    }
+    if (close === -1) return value;
+    searchFrom = tagEnd;
+  }
+  return value;
 }
 
 function maskOtherFramingsOnce(value: string, decodeEscapes: boolean): string {
   let current = value;
   for (const [pattern, kind] of OTHER_FRAMED_CREDENTIALS) {
-    const { folded, map } = foldForMatching(current, decodeEscapes);
+    if (kind === "multipart") {
+      current = maskMultipartOnce(current, decodeEscapes, pattern);
+      continue;
+    }
+    const view = foldForMatching(current, decodeEscapes);
+    const { folded } = view;
     pattern.lastIndex = 0;
     let out = "";
     let cursor = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(folded)) !== null) {
-      const start = map[match.index] ?? current.length;
-      const end = map[match.index + match[0].length] ?? current.length;
+      const start = view.map[match.index] ?? current.length;
+      const end = view.map[match.index + match[0].length] ?? current.length;
       if (start < cursor) continue;
       const head = (() => {
         if (kind === "=") {
           const eq = match[0].indexOf("=");
-          const headEnd = map[match.index + eq + 1] ?? end;
+          const headEnd = view.map[match.index + eq + 1] ?? end;
           return current.slice(start, headEnd);
         }
         const captured = match[1] ?? "";
-        const headEnd = map[match.index + captured.length] ?? end;
+        const headEnd = view.map[match.index + captured.length] ?? end;
         return current.slice(start, headEnd);
       })();
       const body = current.slice(start + head.length, end);
@@ -236,110 +236,40 @@ function maskOtherFramingsOnce(value: string, decodeEscapes: boolean): string {
 }
 
 /**
- * Build a folded copy plus an index map back to the original string, so the
- * match runs on normalized text while the output keeps every byte the match did
- * not cover.
+ * The multipart rule: a credential-named part header, the rest of its line, its line break, an
+ * optional blank line, then a non-empty body masked to the end of the input. Equivalent to the
+ * regex `(name=["']?(?:LABEL)["']?[^\r\n]*\r?\n(?:\r?\n)?)([\s\S]+)`, but linear: when one
+ * candidate's line has no usable terminator, every later candidate on that line fails the same way,
+ * so the search resumes past the line instead of rescanning it from each candidate.
  */
-function foldForMatching(value: string, decodeEscapes = true): { folded: string; map: number[] } {
-  let folded = "";
-  const map: number[] = [];
-  // Serialization escapes are ALIASES for the label, not decoration: a JSON
-  // `\u0069`, a percent-encoded `%69`, and an XML `&#105;` all spell the same
-  // field name to whatever parses the body, while spelling something else to a
-  // literal matcher. Decode them into the matching view (one folded character
-  // per escape, with the whole escape mapped back to its start) so
-  // `author\u0069zation`, `author%69zation`, and `author&#105;zation` are the
-  // label they claim to be.
-  const decodeEscape = (at: number): { ch: string; width: number } | null => {
-    // JSON `\uXXXX`, INCLUDING a surrogate pair. Decoding the halves
-    // independently left `\uD835\uDD69` as two lone surrogates, so the
-    // mathematical letter they spell was never normalized as one code point.
-    const json = /^\\u([0-9a-fA-F]{4})/.exec(value.slice(at, at + 6));
-    if (json) {
-      const high = parseInt(json[1]!, 16);
-      if (high >= 0xd800 && high <= 0xdbff) {
-        const low = /^\\u([0-9a-fA-F]{4})/.exec(value.slice(at + 6, at + 12));
-        const lowCode = low ? parseInt(low[1]!, 16) : NaN;
-        if (lowCode >= 0xdc00 && lowCode <= 0xdfff) {
-          return { ch: String.fromCharCode(high, lowCode), width: 12 };
-        }
-      }
-      return { ch: String.fromCharCode(high), width: 6 };
+function maskMultipartOnce(current: string, decodeEscapes: boolean, partHeader: RegExp): string {
+  const view = foldForMatching(current, decodeEscapes);
+  const { folded } = view;
+  partHeader.lastIndex = 0;
+  let lineEnd = -1;
+  for (let match = partHeader.exec(folded); match !== null; match = partHeader.exec(folded)) {
+    const nameEnd = match.index + match[0].length;
+    if (nameEnd > lineEnd) {
+      lineEnd = nameEnd;
+      while (lineEnd < folded.length && folded[lineEnd] !== "\r" && folded[lineEnd] !== "\n") lineEnd++;
     }
-    // Percent encoding is UTF-8: consecutive `%XX` bytes form ONE character.
-    // Decoding each byte on its own turned `%D0%B5` into two unrelated
-    // Latin-1 characters instead of the Cyrillic `е` the fold would have
-    // recognized.
-    const pct = /^(?:%[0-9a-fA-F]{2})+/.exec(value.slice(at, at + 24));
-    if (pct) {
-      try {
-        const decoded = decodeURIComponent(pct[0]);
-        if (decoded.length >= 1) {
-          // Consume only the bytes that produced the FIRST character, so the
-          // rest of the sequence is decoded on the next iteration.
-          const first = String.fromCodePoint(decoded.codePointAt(0)!);
-          const bytes = new TextEncoder().encode(first).length;
-          return { ch: first, width: bytes * 3 };
-        }
-      } catch {
-        const single = parseInt(pct[0].slice(1, 3), 16);
-        return { ch: String.fromCharCode(single), width: 3 };
-      }
-    }
-    const xml = /^&#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});/.exec(value.slice(at, at + 11));
-    if (xml) {
-      const raw = xml[1]!;
-      const code = raw[0] === "x" || raw[0] === "X"
-        ? parseInt(raw.slice(1), 16)
-        : parseInt(raw, 10);
-      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
-        return { ch: String.fromCodePoint(code), width: xml[0].length };
-      }
-    }
-    // HTML named references. `&colon;` and the other separator names are
-    // resolved exactly; anything else folds to the opaque placeholder so the
-    // label still matches without pretending to know the character.
-    const named = /^&([A-Za-z][A-Za-z0-9]{1,31});/.exec(value.slice(at, at + 34));
-    if (named) {
-      const separator = SEPARATOR_ENTITIES.get(named[1]!.toLowerCase());
-      return { ch: separator ?? NAMED_ENTITY_PLACEHOLDER, width: named[0].length };
-    }
-    return null;
-  };
-  // Iterate by CODE POINT, not UTF-16 code unit: a supplementary character
-  // (mathematical letters, variation selectors above the BMP) is two units, so
-  // a per-unit loop hands each half to the property tests separately and
-  // neither half matches anything. `𝕩-api-key` and a U+E0100 inside a label
-  // both walked straight past the fold that way.
-  let i = 0;
-  while (i < value.length) {
-    const escaped = decodeEscapes ? decodeEscape(i) : null;
-    const ch = escaped ? escaped.ch : String.fromCodePoint(value.codePointAt(i)!);
-    const width = escaped ? escaped.width : ch.length;
-    if (INVISIBLE_FORMAT.test(ch)) {
-      i += width;
+    let headEnd = folded[lineEnd] === "\n" ? lineEnd + 1
+      : folded[lineEnd] === "\r" && folded[lineEnd + 1] === "\n" ? lineEnd + 2 : -1;
+    if (headEnd < 0 || headEnd >= folded.length) {
+      partHeader.lastIndex = lineEnd + 1;
       continue;
     }
-    const mapped = COLON_CONFUSABLES.has(ch)
-      ? ":"
-      : LETTER_CONFUSABLES.get(ch.toLowerCase())
-        // NFKD collapses fullwidth, circled, and mathematical letter variants
-        // onto their ASCII base.
-        ?? (ch.normalize("NFKD").length === 1 ? ch.normalize("NFKD") : ch);
-    // One folded unit per source code point keeps the offset map aligned; a
-    // multi-unit fold would desynchronize it, so those keep the original.
-    folded += mapped.length === 1 ? mapped : ch;
-    // One map entry per EMITTED UTF-16 unit. An escaped supplementary
-    // character emits two units, and giving it one entry desynchronized every
-    // later offset — the mask then landed mid-token and left part of the
-    // credential behind.
-    const emittedText = mapped.length === 1 ? mapped : ch;
-    for (let k = 0; k < emittedText.length; k += 1) map.push(i);
-    i += width;
+    const blank = folded[headEnd] === "\n" ? 1 : folded[headEnd] === "\r" && folded[headEnd + 1] === "\n" ? 2 : 0;
+    if (headEnd + blank < folded.length) headEnd += blank;
+    const start = view.map[match.index] ?? current.length;
+    const end = view.map[folded.length] ?? current.length;
+    const head = current.slice(start, view.map[headEnd] ?? end);
+    if (!current.slice(start + head.length, end).trim()) return current;
+    return current.slice(0, start) + head + REDACTED_SECRET;
   }
-  map.push(value.length);
-  return { folded, map };
+  return current;
 }
+
 
 /**
  * Run the header rule over BOTH matching views and take the union.
@@ -356,14 +286,15 @@ function maskCredentialHeaders(value: string): string {
 }
 
 function maskCredentialHeadersOnce(value: string, decodeEscapes: boolean): string {
-  const { folded, map } = foldForMatching(value, decodeEscapes);
+  const view = foldForMatching(value, decodeEscapes);
+  const { folded } = view;
   COLON_LABELLED_CREDENTIAL.lastIndex = 0;
   let out = "";
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = COLON_LABELLED_CREDENTIAL.exec(folded)) !== null) {
-    const start = map[match.index] ?? value.length;
-    const afterLabel = map[match.index + match[0].length] ?? value.length;
+    const start = view.map[match.index] ?? value.length;
+    const afterLabel = view.map[match.index + match[0].length] ?? value.length;
     if (start < cursor) continue;
     const lineEnd = (() => {
       const nl = value.slice(afterLabel).search(/[\r\n]/);
@@ -404,7 +335,8 @@ function maskCredentialHeadersOnce(value: string, decodeEscapes: boolean): strin
   return out + value.slice(cursor);
 }
 
-const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
+const SECRET_VALUE_PATTERNS: Array<[RegExp, string] | ((value: string) => string)> = [
+  [HUB_RELAY_TOKEN_PATTERN, REDACTED_SECRET],
   // A Bearer token outside a labelled header (prose, JSON fragments, logs).
   // Horizontal whitespace only: `\s+` crossed line boundaries and masked the
   // first word of the NEXT line when a header was quoted with a trailing break.
@@ -420,8 +352,51 @@ const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
   [/((?:"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|refreshToken|accessToken|clientSecret|apiKey)"\s*:\s*"))([^"]+)(")/gi, `$1${REDACTED_SECRET}$3`],
   // Raw JSON "token" field values (Copilot token exchange bodies echo the credential here).
   [/(("token"\s*:\s*"))([^"]+)(")/gi, `$1${REDACTED_SECRET}$4`],
+  // Cognition/Devin session keys, and the bare JWTs several providers hand out.
+  // A Connect EOS trailer can quote the request that carried the key, and the
+  // rules above only fire on a label — `Bearer`, `api_key=`, `"token":` — which
+  // a quoted proto field does not have. `eyJ` is the base64url of `{"`, so the
+  // JWT rule needs a real three-segment shape and does not match ordinary prose.
+  [/\bdevin-session-token\$[A-Za-z0-9._~+/=-]{8,}/g, REDACTED_SECRET],
+  maskJwts,
   [/\b(arn:aws:[A-Za-z0-9_-]+:[A-Za-z0-9-]*:\d{12}:[A-Za-z0-9_/:+=,.@-]+)\b/g, REDACTED_SECRET],
 ];
+
+/**
+ * The JWT rule `\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*` applied in one pass. Each
+ * segment class excludes the dot, so a segment always runs to the end of its run of token
+ * characters and the dot must follow that run. As a regex, every `eyJ` inside one long run without a
+ * dot after it rescanned the rest of the run: quadratic. Here a candidate that fails skips past the
+ * run, because every later candidate in it ends the same run and fails the same way.
+ */
+function maskJwts(value: string): string {
+  if (!value.includes("eyJ")) return value;
+  const start = /\beyJ/g;
+  const runEnd = (from: number): number => {
+    let at = from;
+    while (at < value.length && JWT_SEGMENT_CHAR.test(value[at]!)) at++;
+    return at;
+  };
+  let out = "";
+  let cursor = 0;
+  for (let match = start.exec(value); match !== null; match = start.exec(value)) {
+    const first = match.index + 3;
+    const firstEnd = runEnd(first);
+    const second = firstEnd + 1;
+    const secondEnd = value[firstEnd] === "." && firstEnd - first >= 8 ? runEnd(second) : -1;
+    if (secondEnd < 0 || secondEnd - second < 8 || value[secondEnd] !== ".") {
+      start.lastIndex = Math.max(firstEnd, secondEnd);
+      continue;
+    }
+    const end = runEnd(secondEnd + 1);
+    out += value.slice(cursor, match.index) + REDACTED_SECRET;
+    cursor = end;
+    start.lastIndex = end;
+  }
+  return cursor === 0 ? value : out + value.slice(cursor);
+}
+
+const JWT_SEGMENT_CHAR = /[A-Za-z0-9_-]/;
 
 type HeaderRecord = Record<string, string | string[] | undefined>;
 
@@ -436,11 +411,26 @@ function isSensitiveKey(key: string): boolean {
 }
 
 export function redactSecretString(value: string): string {
-  let redacted = maskOtherFramings(maskCredentialHeaders(value));
-  for (const [pattern, replacement] of SECRET_VALUE_PATTERNS) {
-    redacted = redacted.replace(pattern, replacement);
+  // Every labelled grammar needs ':', '=' or '<'. Only literal ASCII without escape introducers
+  // can rule those out before folding; encoded or Unicode aliases must keep both matching views.
+  // Minted OpenCodex credentials need no label, so their mask runs on both paths.
+  let redacted = redactOpenCodexCredentials(/[<:=\\%&]|[^\x00-\x7f]/.test(value)
+    ? maskOtherFramings(maskCredentialHeaders(value)) : value);
+  for (const rule of SECRET_VALUE_PATTERNS) {
+    redacted = typeof rule === "function" ? rule(redacted) : redacted.replace(rule[0], rule[1]);
   }
   return redacted;
+}
+
+/** Shared bounded representation for caller-controlled scalar metadata stored in logs. */
+export function sanitizeLogMetadataString(value: unknown, maxLength = 64): string | undefined {
+  if (typeof value !== "string" || !Number.isInteger(maxLength) || maxLength < 1) return undefined;
+  // Remove every control/line-separator code point that common terminals and log viewers
+  // can render as a record boundary before the value reaches a single-line log field.
+  const filtered = value.trim().replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "");
+  if (!filtered) return undefined;
+  const redacted = redactSecretString(filtered).trim();
+  return redacted ? redacted.slice(0, maxLength) : undefined;
 }
 
 export function redactSecrets(value: unknown): unknown {
@@ -477,7 +467,7 @@ export function redactUrlForLog(url: string): string {
     parsed.password = "";
     parsed.search = "";
     parsed.hash = "";
-    return parsed.toString();
+    return parsed.toString().replace(HUB_RELAY_TOKEN_PATTERN, REDACTED_SECRET);
   } catch {
     return redactSecretString(url.split("?")[0] ?? url);
   }

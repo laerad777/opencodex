@@ -308,9 +308,11 @@ export function ApiKeysModelsPanel({
 export function ApiKeysUsagePanel({
   endpoints,
   claudeCodeEnabled,
+  geminiEnabled = false,
 }: {
   endpoints: ApiEndpointInfo;
   claudeCodeEnabled: boolean;
+  geminiEnabled?: boolean;
 }) {
   const { t } = useI18n();
   const sampleInput = JSON.stringify(t("api.usageSampleInput"));
@@ -319,7 +321,7 @@ export function ApiKeysUsagePanel({
   -H "x-opencodex-api-key: ocx_YOUR_KEY_HERE" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "gpt-5.4",
+    "model": "gpt-5.6-luna",
     "messages": [{"role": "user", "content": ${sampleInput}}]
   }'`;
 
@@ -327,7 +329,7 @@ export function ApiKeysUsagePanel({
   -H "x-opencodex-api-key: ocx_YOUR_KEY_HERE" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "gpt-5.4",
+    "model": "gpt-5.6-luna",
     "input": ${sampleInput}
   }'`;
 
@@ -338,6 +340,14 @@ export function ApiKeysUsagePanel({
     "model": "claude-sonnet-4-6",
     "max_tokens": 64,
     "messages": [{"role": "user", "content": ${sampleInput}}]
+  }'`;
+
+  const geminiModelAction = "google-antigravity/gemini-3.8-flash:generateContent";
+  const geminiExample = `curl ${endpoints.geminiModels}/${geminiModelAction} \\
+  -H "x-opencodex-api-key: ocx_YOUR_KEY_HERE" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": ${sampleInput}}]}]
   }'`;
 
   return (
@@ -361,6 +371,12 @@ export function ApiKeysUsagePanel({
           <div className="awi-usage-example">
             <h4 className="awi-usage-example-title">{t("api.usageMessagesTitle")}</h4>
             <CopyableExample text={messagesExample} />
+          </div>
+        )}
+        {geminiEnabled && endpoints.geminiModels && (
+          <div className="awi-usage-example">
+            <h4 className="awi-usage-example-title">{t("api.usageGeminiTitle")}</h4>
+            <CopyableExample text={geminiExample} />
           </div>
         )}
       </div>

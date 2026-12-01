@@ -1,3 +1,17 @@
+import { readConfigForAdmittedMutation } from "../../config/persisted-mutation";
+import { ConfigWritePublishedError } from "../../config/persist-unlocked";
+import { getConfigDir as configRoot, withConfigDirHardeningSettled as settleConfigRoot } from "../../config/paths";
+import { WindowsSecretAclSettleTimeoutError } from "../../lib/windows-secret-acl";
+import { mirrorDesiredEnabledOntoSnapshot } from "./claude-desktop-config-writers";
+import { ensureManagementClaudeIntercept, interceptStartRefusal } from "./claude-intercept-routes";
+import { persistCommittedDesktopGateway } from "../../claude/desktop-gateway-state";
+import { commitClaudeCodeBlock } from "../../claude/claude-code-block";
+import { HomeAsideIntentDerivationError, initializeHomeRouteIntentDefaults } from "../../routing/home-route-intent";
+import { homeHasLinks } from "../../routing/home-route-capture";
+import { recordHomeNativeDecision, RouteIntentStateUnreadableError } from "../../routing/route-intent-state";
+import { withDurableRouteNativeSettings } from "../../routing/route-to-live-settings";
+import { withLinkApply, LinkApplyBusyError } from "../../client/link-home";
+import { ConfigMutationLockError, withConfigMutationLockSync } from "../../config/mutation-lock";
 /**
  * Toggle routes for the integrations that are NOT file-merged clients.
  *
@@ -17,20 +31,44 @@
  * Design of record: devlog/_fin/260803_integrations_toggle_all/030 (routes),
  * 011 (Claude Code), 012 (Grok).
  */
-import { loadConfig, readRuntimePort, saveConfigPreservingClaudeCode } from "../../config";
-import { desktopVisibleNativeSlugs, filterCatalogVisibleModels, nativeOpenAiContextWindow, visibleNativeSlugs } from "../../codex/catalog";
+import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { adoptPersistedClaudeCode, getConfigPath, loadConfig, mutatePersistedConfig, saveConfigPreservingClaudeCode } from "../../config";
+import { readRuntimePort } from "../../config/process-state";
+import { desktopVisibleNativeSlugs, filterCatalogVisibleModels, nativeContextLimits } from "../../codex/catalog";
+import { getCodexHome } from "../../codex/paths";
+import { providerContextCap } from "../../providers/context-cap";
+import { OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import { inspectDesktop3pConfigLibrary, removeDesktop3pStandardPivot, writeDesktop3pConfig } from "../../claude/desktop-3p";
-import { injectGrokConfig, stripGrokConfig, type GrokInjectModel } from "../../grok/inject";
+import {
+  applyDesktopFirstParty, withFirstPartySecretsSettled,
+  captureDesktopFirstPartyRollback, rollbackDesktopFirstPartySettled,
+  inspectDesktopFirstParty,
+  observeClaudeDesktopMode,
+  recordClaudeDesktopMode,
+  removeDesktopFirstParty, removeDesktopFirstPartySettled,
+  resolveClaudeDesktopApplyMode,
+  type ClaudeDesktopMode,
+  type InterceptSecretDiagnostic,
+} from "../../claude/desktop-first-party";
+import { FIRST_PARTY_ACCOUNT_RISK } from "../../claude/desktop-risk";
+import type { DesktopPickerStatus } from "../../claude/desktop-picker";
+import { pickerPreferenceOn, runPickerTransition } from "./claude-desktop-picker-routes";
+import { projectGrokCatalog } from "../../grok/catalog";
+import { injectGrokConfig, stripGrokConfig } from "../../grok/inject";
 import { inspectGrokConfig } from "../../grok/inspect";
 import { grokConfigPath } from "../../grok/status";
 import { assertNativeTeardownOwned } from "../../integrations/native/ownership-preflight";
 import type { CodexNativeRestoreResult } from "../../codex/inject";
 import type { OcxConfig } from "../../types";
+import { getConfigDir } from "../../config/paths";
 import { jsonResponse } from "../auth-cors";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
-import type { ManagementContext } from "./context";
+import { managementInferencePort, type ManagementContext } from "./context";
 
 export type NativeIntegrationClientId = "claude" | "grok" | "codex" | "claude-desktop";
+
+type NativeDecisionContext = ManagementContext & { decisionProgress?: { desiredEnabled?: boolean } };
 
 /** Every reason this module can decline, in one place (audit r3 #6). */
 export type NativeRefusalReason =
@@ -41,7 +79,9 @@ export type NativeRefusalReason =
   | "write_failed"
   | "metadata_unreadable"
   | "cleanup_incomplete"
-  | "desired_state_changed";
+  | "desired_state_changed"
+  | "foreign_env"
+  | "intercept_disabled";
 
 export interface NativeStatus {
   clientId: NativeIntegrationClientId;
@@ -70,7 +110,10 @@ export interface NativeToggleEnvelope {
   desiredEnabled: boolean;
   /** Present when the outcome needs more than success/failure to be honest. */
   reason?: string;
+  interceptReason?: string | null;
   artifacts?: CodexNativeRestoreResult["artifacts"];
+  /** Where the read-only Connections view explains this client's state (Codex only). */
+  connections?: "/api/connections";
 }
 
 export interface NativeRefusalEnvelope {
@@ -82,6 +125,12 @@ export interface NativeRefusalEnvelope {
   /** Present on every post-commit refusal; absent only for pre-commit refusals. */
   desiredEnabled?: boolean;
   residualPaths?: string[];
+  diagnostic?: InterceptSecretDiagnostic | NativeConfigDiagnostic;
+}
+
+interface NativeConfigDiagnostic {
+  stage: "config";
+  cause: "SQLITE_NOTADB" | "SQLITE_CORRUPT" | "SQLITE_CANTOPEN" | "SQLITE_IOERR" | "EACCES" | "EPERM" | "ENOENT" | "EIO" | "unknown";
 }
 
 export type NativePostCommitRefusalEnvelope = Omit<NativeRefusalEnvelope, "desiredEnabled"> & {
@@ -93,7 +142,7 @@ function refusal(
   clientId: NativeIntegrationClientId,
   reason: NativeRefusalReason,
   message: string,
-  extra: Pick<NativeRefusalEnvelope, "desiredEnabled" | "residualPaths"> = {},
+  extra: Pick<NativeRefusalEnvelope, "desiredEnabled" | "residualPaths" | "diagnostic"> = {},
 ): Response {
   return jsonResponse({
     error: status >= 500 ? "native integration change failed" : "native integration change refused",
@@ -107,7 +156,7 @@ function postCommitRefusal(
   clientId: NativeIntegrationClientId,
   reason: NativeRefusalReason,
   message: string,
-  extra: Pick<NativePostCommitRefusalEnvelope, "desiredEnabled" | "residualPaths">,
+  extra: Pick<NativePostCommitRefusalEnvelope, "desiredEnabled" | "residualPaths" | "diagnostic">,
 ): Response {
   return jsonResponse({
     error: status >= 500 ? "native integration change failed" : "native integration change refused",
@@ -120,7 +169,7 @@ function desktopStatus(config: ManagementContext["config"]): NativeStatus {
   const seen = inspectDesktop3pConfigLibrary({
     appliedFingerprint: config.claudeCode?.desktopProfile?.appliedFingerprint ?? null,
   });
-  const state: NativeStatus["state"] = seen.kind === "gateway_ours"
+  const gatewayState: NativeStatus["state"] = seen.kind === "gateway_ours"
     ? "current"
     : seen.kind === "unsafe" || seen.kind === "broken" ? "unsafe" : "absent";
   const disableBlocked = seen.kind === "unsafe" || seen.kind === "broken" || seen.kind === "foreign"
@@ -129,6 +178,14 @@ function desktopStatus(config: ManagementContext["config"]): NativeStatus {
         message: "Claude Desktop configuration cannot be changed safely.",
       }
     : null;
+  // First-party mode lives in Claude Code's settings.json, not in Desktop's library. A leftover
+  // gateway profile still counts as current (it is what Desktop is actually running).
+  const firstParty = resolveClaudeDesktopApplyMode(config, observeClaudeDesktopMode(config)) === "first-party" && gatewayState === "absent"
+    ? inspectDesktopFirstParty(config)
+    : null;
+  const state: NativeStatus["state"] = firstParty
+    ? firstParty.settings.kind === "unreadable" ? "unsafe" : firstParty.applied ? "current" : "absent"
+    : gatewayState;
   return {
     clientId: "claude-desktop",
     state,
@@ -157,11 +214,26 @@ function claudeStatus(config: ManagementContext["config"], configPath: string): 
   };
 }
 
+/**
+ * The state the latest Codex toggle in this process reported, keyed by the intent it
+ * applied. Intent alone cannot describe an apply or restore that did not complete: the
+ * PUT reports `absent` for a skipped or failed enable and `unsafe` for an incomplete
+ * restore, and the next GET must not turn those into `current` or `absent`. It applies
+ * only while the persisted intent still matches; a restart re-runs startup convergence.
+ */
+let codexLastToggle: { desiredEnabled: boolean; state: NativeStatus["state"] } | null = null;
+
+function rememberCodexToggle(desiredEnabled: boolean, state: NativeStatus["state"]): NativeStatus["state"] {
+  codexLastToggle = { desiredEnabled, state };
+  return state;
+}
+
 function codexStatus(config: ManagementContext["config"], configPath: string): NativeStatus {
   const desiredEnabled = config.clientIntegrations?.codex !== false;
+  const reported = codexLastToggle?.desiredEnabled === desiredEnabled ? codexLastToggle.state : null;
   return {
     clientId: "codex",
-    state: desiredEnabled ? "current" : "absent",
+    state: reported ?? (desiredEnabled ? "current" : "absent"),
     installed: true,
     configPath,
     desiredEnabled,
@@ -217,10 +289,64 @@ function grokStatus(config: ManagementContext["config"]): NativeStatus {
  * whole class to a retryable 409 would tell the user to retry a lock file they
  * cannot open, which fails identically forever (audit r8 #2).
  */
-function isLockContention(error: unknown): boolean {
+function isConfigMutationContention(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const cause = (error as { cause?: { code?: unknown } }).cause;
   return cause?.code === "SQLITE_BUSY";
+}
+
+function configFailureDiagnostic(error: unknown): NativeConfigDiagnostic {
+  const cause = error instanceof ConfigMutationLockError || error instanceof ConfigWritePublishedError ? error.cause : error;
+  const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+  const allowed: readonly NativeConfigDiagnostic["cause"][] = ["SQLITE_NOTADB", "SQLITE_CORRUPT", "SQLITE_CANTOPEN", "SQLITE_IOERR", "EACCES", "EPERM", "ENOENT", "EIO"];
+  return { stage: "config", cause: allowed.find(value => value === code) ?? "unknown" };
+}
+
+/** ACL admission and Home apply exclusion precede this synchronous C section. */
+async function commitNativeDecision(
+  ctx: NativeDecisionContext, clientId: NativeIntegrationClientId, enabled: boolean,
+  persist: () => boolean | Response,
+): Promise<Response | null> {
+  let published = false;
+  try {
+    return await settleConfigRoot(configRoot(), () => withConfigMutationLockSync(() => {
+      // Capture the Children's defaults from the durable switches before this one changes, under
+      // the rule every Home-only switch writer follows: only once the Home has a link. Another
+      // process may have changed the switches since this server loaded its snapshot. A Home with
+      // no link has no Child to protect, so the toggle changes only the switch.
+      const linked = homeHasLinks();
+      if (linked) initializeHomeRouteIntentDefaults(withDurableRouteNativeSettings(ctx.config), ctx.version);
+      const result = persist();
+      if (result instanceof Response) return result;
+      published = result;
+      if (published && ctx.decisionProgress) ctx.decisionProgress.desiredEnabled = enabled;
+      // The switch just written is the Home's decision; route intent keeps no Home entry for it.
+      if (linked) recordHomeNativeDecision(clientId);
+      if (ctx.decisionProgress) ctx.decisionProgress.desiredEnabled = enabled;
+      return null;
+    }));
+  } catch (error) {
+    if (error instanceof WindowsSecretAclSettleTimeoutError && !published) {
+      const firstParty = clientId === "claude-desktop" && resolveClaudeDesktopApplyMode(ctx.config, observeClaudeDesktopMode(ctx.config)) === "first-party";
+      return refusal(500, clientId, "write_failed", "Config ACL settlement timed out. Nothing was written; retry after it settles.",
+        firstParty ? { diagnostic: { stage: "ca", cause: "ETIMEDOUT" } } : {});
+    }
+    if (error instanceof HomeAsideIntentDerivationError) return refusal(409, clientId, "metadata_unreadable",
+      "Existing Aside ownership could not be resolved. Repair the Aside accounts.json manifest and stable userId selection, or choose an explicit Home Aside intent with ocx route to aside on or ocx route to aside off, then retry. Existing policy was preserved.");
+    if (error instanceof RouteIntentStateUnreadableError && !published) return refusal(500, clientId, "metadata_unreadable", error.message);
+    if (published || error instanceof ConfigWritePublishedError) {
+      if (clientId === "claude-desktop" && error instanceof ConfigWritePublishedError) mirrorDesiredEnabledOntoSnapshot(ctx.config, clientId, enabled);
+      const busy = isConfigLockError(error) && isConfigMutationContention(error);
+      return postCommitRefusal(busy ? 409 : 500, clientId, busy ? "config_busy" : "write_failed",
+        "The native switch was saved, but Home route intent or configuration bookkeeping did not complete. Repair configuration storage if needed, then retry the same switch to reconcile Home intent and apply it.",
+        { desiredEnabled: enabled, diagnostic: configFailureDiagnostic(error) });
+    }
+    const busy = isConfigLockError(error) && isConfigMutationContention(error);
+    return refusal(busy ? 409 : 500, clientId, busy ? "config_busy" : "write_failed",
+      busy ? "Another process is saving the configuration right now. Nothing was written; retry in a moment."
+        : "The native decision could not be saved. Inspect and repair configuration storage, then retry.",
+      busy ? {} : { diagnostic: configFailureDiagnostic(error) });
+  }
 }
 
 function isConfigLockError(error: unknown): boolean {
@@ -240,13 +366,8 @@ function isConfigLockError(error: unknown): boolean {
  */
 let grokToggleFlight: Promise<Response> | null = null;
 
-/**
- * Dynamic import, never static: management-api.ts statically imports THIS
- * module, so a static import of fetchAllModels back from it would close a
- * cycle. sync.ts:18-21 dodges the same cycle the same way.
- */
 async function defaultFetchAllModels(config: OcxConfig) {
-  const { fetchAllModels } = await import("../management-api");
+  const { fetchAllModels } = await import("./shared");
   return fetchAllModels(config);
 }
 
@@ -282,7 +403,7 @@ let codexToggleFlight: Promise<Response> | null = null;
  * reads the persisted intent and converges — whereas converging first and dying
  * would leave artifacts the next start silently undoes.
  */
-async function handleCodexToggle(ctx: ManagementContext): Promise<Response> {
+async function handleCodexToggle(ctx: NativeDecisionContext): Promise<Response> {
   const { req } = ctx;
   if (codexToggleFlight) {
     return refusal(409, "codex", "config_busy",
@@ -302,21 +423,27 @@ async function handleCodexToggle(ctx: ManagementContext): Promise<Response> {
     const enabled = body.enabled;
 
     const { setCodexIntegrationEnabled } = await import("../../codex/desired-state");
-    const persisted = setCodexIntegrationEnabled(enabled);
+    let decisionResult!: ReturnType<typeof setCodexIntegrationEnabled>;
     /*
      * `missing` does not block the switch — see the Grok route for the reasoning.
      * A user with no config file yet still gets the artifact change; what they
      * lose is durability across a restart, and the envelope says so rather than
      * implying the switch failed.
      */
-    if (!persisted.ok && persisted.reason !== "missing") {
-      return refusal(
-        persisted.retryable ? 409 : 500,
-        "codex",
-        persisted.retryable ? "config_busy" : "write_failed",
-        persisted.message,
-      );
-    }
+    const decisionRefusal = await commitNativeDecision(ctx, "codex", enabled, () => {
+      decisionResult = setCodexIntegrationEnabled(enabled);
+      if (!decisionResult.ok && decisionResult.reason !== "missing") {
+        return refusal(
+          decisionResult.retryable ? 409 : 500,
+          "codex",
+          decisionResult.retryable ? "config_busy" : "write_failed",
+          decisionResult.message,
+        );
+      }
+      return decisionResult.ok;
+    });
+    if (decisionRefusal) return decisionRefusal;
+    const persisted = decisionResult;
     const durable = persisted.ok;
 
     if (enabled) {
@@ -329,16 +456,16 @@ async function handleCodexToggle(ctx: ManagementContext): Promise<Response> {
       const applied = await syncModelsToCodex(port);
       if (applied.status === "skipped") {
         return jsonResponse({
-          ok: true, clientId: "codex", changed: durable && persisted.status === "committed",
-          state: "absent",
+          ok: true, clientId: "codex", connections: "/api/connections", changed: durable && persisted.status === "committed",
+          state: rememberCodexToggle(true, "absent"),
           desiredEnabled: enabled,
           message: "Codex integration is OFF; enable did not change Codex.",
           reason: "apply_incomplete",
         } satisfies NativeToggleEnvelope);
       }
       return jsonResponse({
-        ok: true, clientId: "codex", changed: durable && persisted.status === "committed",
-        state: applied.ok ? "current" : "absent",
+        ok: true, clientId: "codex", connections: "/api/connections", changed: durable && persisted.status === "committed",
+        state: rememberCodexToggle(true, applied.ok ? "current" : "absent"),
         desiredEnabled: enabled,
         message: applied.ok
           ? "Codex now routes through opencodex"
@@ -353,20 +480,22 @@ async function handleCodexToggle(ctx: ManagementContext): Promise<Response> {
     if (durable && persisted.status === "unchanged") {
       const { classifyNativeRoutedResidue } = await import("../../codex/native-residue");
       if (classifyNativeRoutedResidue().kind === "clean") {
+        rememberCodexToggle(false, "absent");
         return jsonResponse({
-          ok: true, clientId: "codex", changed: false, state: "absent", desiredEnabled: false,
+          ok: true, clientId: "codex", connections: "/api/connections", changed: false, state: "absent", desiredEnabled: false,
           message: "Codex integration is already OFF and native; no Codex files changed.",
         } satisfies NativeToggleEnvelope);
       }
     }
     const { restoreNativeCodexAsync } = await import("../../codex/inject");
+    const { OCX_NATIVE_REPLAY_RECOVERY_NOTE } = await import("../../responses/compaction");
     const restored = await restoreNativeCodexAsync({ revalidateDesiredState: true });
     return jsonResponse({
-      ok: true, clientId: "codex", changed: durable && persisted.status === "committed",
-      state: restored.success ? "absent" : "unsafe",
+      ok: true, clientId: "codex", connections: "/api/connections", changed: durable && persisted.status === "committed",
+      state: rememberCodexToggle(false, restored.success ? "absent" : "unsafe"),
       desiredEnabled: enabled,
       message: restored.success
-        ? "Codex restored to its native path; the proxy is still serving other clients"
+        ? `Codex restored to its native path; the proxy is still serving other clients. ${OCX_NATIVE_REPLAY_RECOVERY_NOTE}`
         : `Codex intent saved, but restoring the native path did not complete: ${restored.message}`,
       ...(restored.success
         ? (durable ? {} : { reason: "not_durable" })
@@ -381,7 +510,7 @@ async function handleCodexToggle(ctx: ManagementContext): Promise<Response> {
   }
 }
 
-async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
+async function handleGrokToggle(ctx: NativeDecisionContext): Promise<Response> {
   const { req, config, deps } = ctx;
   /*
    * The guard stands BEFORE the first await, or two concurrent PUTs could both
@@ -428,7 +557,7 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
      * on, where the other order leaves artifacts the next start undoes.
      */
     const { setGrokIntegrationEnabled } = await import("../../codex/desired-state");
-    const persisted = setGrokIntegrationEnabled(enabled);
+    let decisionResult!: ReturnType<typeof setGrokIntegrationEnabled>;
     /*
      * `missing` does NOT block the toggle here.
      *
@@ -440,14 +569,20 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
      * on the envelope says. `conflict` and `invalid` are different: another
      * writer won, or the file is malformed and must not be overwritten.
      */
-    if (!persisted.ok && persisted.reason !== "missing") {
-      return refusal(
-        persisted.retryable ? 409 : 500,
-        "grok",
-        persisted.retryable ? "config_busy" : "write_failed",
-        persisted.message,
-      );
-    }
+    const decisionRefusal = await commitNativeDecision(ctx, "grok", enabled, () => {
+      decisionResult = setGrokIntegrationEnabled(enabled);
+      if (!decisionResult.ok && decisionResult.reason !== "missing") {
+        return refusal(
+          decisionResult.retryable ? 409 : 500,
+          "grok",
+          decisionResult.retryable ? "config_busy" : "write_failed",
+          decisionResult.message,
+        );
+      }
+      return decisionResult.ok;
+    });
+    if (decisionRefusal) return decisionRefusal;
+    const persisted = decisionResult;
     const durable = persisted.ok;
     const desiredEnabled = durable ? loadConfig().clientIntegrations?.grok !== false : enabled;
 
@@ -489,7 +624,7 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
      * a stale config.hostname picks the wrong loopback policy branch entirely.
      */
     const runtime = (deps.readRuntimePort ?? readRuntimePort)(process.pid);
-    const port = runtime?.port ?? (Number(ctx.url.port) || config.port);
+    const port = deps.liveListenPort?.() ?? runtime?.port ?? managementInferencePort(ctx);
     const hostname = runtime?.hostname ?? config.hostname;
 
     /*
@@ -499,21 +634,10 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
      * synchronous from entry (012 §One preflight is not enough).
      */
     const fetchModels = deps.fetchAllModels ?? defaultFetchAllModels;
-    let models: GrokInjectModel[];
+    let projection: ReturnType<typeof projectGrokCatalog>;
     try {
-      const routed = filterCatalogVisibleModels(await fetchModels(config), config);
-      models = [
-        // Native slugs carry their context window: without it Grok falls back
-        // to its own 200k default and understates a 372k model.
-        ...visibleNativeSlugs(config).map(id => {
-          const contextWindow = nativeOpenAiContextWindow(id);
-          return { id, ...(contextWindow !== undefined ? { contextWindow } : {}) };
-        }),
-        ...routed.map(m => ({
-          id: m.alias ?? `${m.provider}/${m.id}`,
-          ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
-        })),
-      ];
+      const allRouted = await fetchModels(config);
+      projection = projectGrokCatalog(allRouted, config);
     } catch (error) {
       // A catalog failure must never write an empty fence (syncGrokConfig
       // guards this; the route inherits the rule). Nothing was written.
@@ -526,12 +650,17 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
     if (recheck.kind === "orphaned_marker") return postCommitRefusal(409, "grok", "orphaned_marker", ORPHANED_MARKER_MESSAGE, { desiredEnabled });
 
     const inject = deps.injectGrokConfig ?? injectGrokConfig;
-    const result = inject(port, models, {
+    const result = inject(port, projection.models, {
       ...(hostname !== undefined ? { hostname } : {}),
       // The FULL list plus the exclusion set, never a pre-filtered list: the
       // writer allocates aliases over everything, so a model's alias never
       // depends on its neighbours' switches.
       excluded: new Set(config.grokExcludedModels ?? []),
+      // Visibility filters decide what to emit, not whether an owned pre-fence table is still
+      // current. Otherwise a hidden model is mistaken for retired state and survives outside.
+      catalogModelIds: projection.catalogModelIds,
+      disabledProviderNamespaces: projection.disabledProviderNamespaces,
+      comboPublicModelIds: projection.comboPublicModelIds,
     });
 
     if (result.skippedReason === "non-loopback") {
@@ -598,13 +727,67 @@ async function handleGrokToggle(ctx: ManagementContext): Promise<Response> {
   }
 }
 
+export function firstPartyRefusalMessage(
+  reason: "intercept_disabled" | "ca_unavailable" | "unreadable" | "foreign_env",
+  path: string,
+): string {
+  switch (reason) {
+    case "intercept_disabled":
+      return "First-party mode needs the Claude intercept proxy, which is off in this configuration (claudeCode.intercept.enabled / client role). Use gateway mode instead.";
+    case "ca_unavailable":
+      return `The local intercept certificate could not be created (${path}).`;
+    case "unreadable":
+      return `Claude Code settings could not be parsed (${path}); nothing was written.`;
+    case "foreign_env":
+      return `Claude Code settings already set HTTPS_PROXY or NODE_EXTRA_CA_CERTS to a value opencodex does not own (${path}); remove them first or use gateway mode.`;
+  }
+}
+
+/** One line for a toggle message about picker mode after a first-party enable. */
+function pickerStateNote(picker: DesktopPickerStatus): string {
+  if (picker.reason === "active" || picker.reason === "restart_required") {
+    return "Picker mode is on: fully quit and reopen Claude Desktop to see OpenCodex models in the Code tab.";
+  }
+  if (picker.reason === "trust_pending" || picker.reason === "trust_declined") {
+    return `Picker mode is waiting for certificate trust: run ${picker.hint ?? "ocx claude desktop picker trust"}.`;
+  }
+  return `Picker mode is off (${picker.reason}).`;
+}
+
+/** Empty unless turning picker mode off left something behind. */
+function pickerCleanupNote(picker: DesktopPickerStatus): string {
+  return picker.residual?.length
+    ? `Picker mode cleanup is incomplete (${picker.residual.join(", ")}); run ocx claude desktop picker off.`
+    : "";
+}
+
+/** Record which Desktop mode is applied; `false` when the config file could not be updated. */
+async function persistDesktopModeMarker(config: ManagementContext["config"], desktopMode: ClaudeDesktopMode): Promise<boolean> {
+  try {
+    return await settleConfigRoot(configRoot(), () => {
+      const outcome = mutatePersistedConfig(persisted => {
+      const result = recordClaudeDesktopMode(persisted, desktopMode);
+      return { changed: result.changed, value: structuredClone(persisted.claudeCode) };
+      });
+      if (outcome.status === "unavailable") return false;
+    adoptPersistedClaudeCode(config, outcome.value);
+    // Pin the committed leaf: an unarmed baseline can otherwise retain a stale live mode.
+    recordClaudeDesktopMode(config, desktopMode);
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 let claudeDesktopToggleFlight: Promise<Response> | null = null;
 
-async function handleClaudeDesktopToggle(ctx: ManagementContext): Promise<Response> {
+async function handleClaudeDesktopToggle(ctx: NativeDecisionContext): Promise<Response> {
   if (claudeDesktopToggleFlight) {
     return refusal(409, "claude-desktop", "config_busy",
       "Another Claude Desktop change is already in flight. Nothing was written — try again in a moment.");
   }
+  let committedDesiredEnabled: boolean | undefined;
   claudeDesktopToggleFlight = (async (): Promise<Response> => {
     let body: { enabled?: unknown };
     try {
@@ -616,75 +799,219 @@ async function handleClaudeDesktopToggle(ctx: ManagementContext): Promise<Respon
     if (typeof body.enabled !== "boolean") return jsonResponse({ error: "enabled must be a boolean" }, 400);
 
     const { setIntegrationEnabled } = await import("../../codex/desired-state");
-    const persisted = setIntegrationEnabled("claude-desktop", body.enabled);
-    if (!persisted.ok) {
-      return refusal(persisted.retryable ? 409 : 500, "claude-desktop", persisted.retryable ? "config_busy" : "write_failed", persisted.message);
-    }
+    const enabled = body.enabled;
+    const decisionRefusal = await commitNativeDecision(ctx, "claude-desktop", enabled, () => {
+      const result = setIntegrationEnabled("claude-desktop", enabled);
+      if (result.ok) {
+        committedDesiredEnabled = enabled;
+        mirrorDesiredEnabledOntoSnapshot(ctx.config, "claude-desktop", enabled);
+      }
+      return result.ok ? true : refusal(result.retryable ? 409 : 500, "claude-desktop", result.retryable ? "config_busy" : "write_failed", result.message);
+    });
+    if (decisionRefusal) return decisionRefusal;
     const desiredEnabled = loadConfig().clientIntegrations?.["claude-desktop"] !== false;
+    committedDesiredEnabled = desiredEnabled;
     const current = loadConfig();
     const fingerprint = current.claudeCode?.desktopProfile?.appliedFingerprint ?? null;
 
     if (!body.enabled) {
-      const removed = (ctx.deps.removeDesktop3pStandardPivot ?? removeDesktop3pStandardPivot)({ appliedFingerprint: fingerprint });
-      if (removed.kind === "cleanup_incomplete") {
-        return postCommitRefusal(500, "claude-desktop", "cleanup_incomplete",
-          "Claude Desktop now points at standard mode, but credential cleanup is incomplete.",
-          { desiredEnabled, residualPaths: removed.residualPaths ?? [] });
-      }
-      if (!removed.ok) {
-        return postCommitRefusal(409, "claude-desktop", removed.reason === "metadata_unreadable" ? "metadata_unreadable" : "write_failed",
-          "Claude Desktop configuration could not be changed safely.", { desiredEnabled });
-      }
-      return jsonResponse({
-        ok: true, clientId: "claude-desktop", changed: removed.changed, state: "absent", desiredEnabled,
-        message: removed.changed ? "Claude Desktop integration disabled." : "Claude Desktop integration is already off.",
-      } satisfies NativeToggleEnvelope);
+      // Picker mode goes first: stop terminating claude.ai, drop its profile and trust.
+      return await runPickerTransition(current, async ops => {
+        const pickerOff = await ops.disableLocked({ persist: false });
+        const firstPartyRemoved = await removeDesktopFirstPartySettled(loadConfig);
+        if (!firstPartyRemoved.ok) {
+          return postCommitRefusal(409, "claude-desktop", "write_failed",
+            `Claude Code settings could not be read (${firstPartyRemoved.path}); the first-party proxy env was left in place.`, { desiredEnabled });
+        }
+        const removed = await settleConfigRoot(configRoot(), () => (ctx.deps.removeDesktop3pStandardPivot ?? removeDesktop3pStandardPivot)({ appliedFingerprint: readConfigForAdmittedMutation().claudeCode?.desktopProfile?.appliedFingerprint ?? null }));
+        if (removed.kind === "cleanup_incomplete") {
+          return postCommitRefusal(500, "claude-desktop", "cleanup_incomplete",
+            "Claude Desktop now points at standard mode, but credential cleanup is incomplete.",
+            { desiredEnabled, residualPaths: removed.residualPaths ?? [] });
+        }
+        if (!removed.ok) {
+          return postCommitRefusal(409, "claude-desktop", removed.reason === "metadata_unreadable" ? "metadata_unreadable" : "write_failed",
+            "Claude Desktop configuration could not be changed safely.", { desiredEnabled });
+        }
+        const changed = removed.changed || firstPartyRemoved.changed;
+        return jsonResponse({
+          ok: true, clientId: "claude-desktop", changed, state: "absent", desiredEnabled,
+          message: [
+            changed ? "Claude Desktop integration disabled." : "Claude Desktop integration is already off.",
+            firstPartyRemoved.retainedFor === "cli" ? "Shared first-party settings remain for Claude Code CLI." : "",
+            pickerCleanupNote(pickerOff),
+          ].filter(Boolean).join(" "),
+        } satisfies NativeToggleEnvelope);
+      });
+    }
+
+    if (resolveClaudeDesktopApplyMode(current, observeClaudeDesktopMode(current)) === "first-party") {
+      const startRefusal = interceptStartRefusal(ctx);
+      if (startRefusal) return startRefusal;
+      const started = await ensureManagementClaudeIntercept(ctx);
+      if (!started.ok) return jsonResponse({ ...started, code: started.reason }, 409);
+      const { claudeInterceptProxyPort } = await import("../../claude/intercept/runtime");
+      const configured = claudeInterceptProxyPort(current, current.port ?? 10100);
+      if (started.state.proxyPort !== configured) return jsonResponse({ ok: false, code: "port_mismatch", bound: started.state.proxyPort, configured }, 409);
+      // The whole switch runs under the picker lock, in today's order: env first, then gateway cleanup.
+      return await runPickerTransition(current, async ops => {
+        let rollback!: ReturnType<typeof captureDesktopFirstPartyRollback>;
+        const applied = await withFirstPartySecretsSettled(getConfigDir(), () => {
+          const fresh = readConfigForAdmittedMutation(); rollback = captureDesktopFirstPartyRollback(fresh); return applyDesktopFirstParty(fresh);
+        });
+        if (!applied.ok) {
+          const reason = applied.reason === "foreign_env" || applied.reason === "intercept_disabled" ? applied.reason : "write_failed";
+          return postCommitRefusal(applied.reason === "unreadable" || applied.reason === "ca_unavailable" ? 500 : 409, "claude-desktop", reason,
+            firstPartyRefusalMessage(applied.reason, applied.path), { desiredEnabled, ...(applied.diagnostic ? { diagnostic: applied.diagnostic } : {}) });
+        }
+        let gatewayRemoved = false, modeCommitted = false;
+        try {
+        const library = inspectDesktop3pConfigLibrary({ appliedFingerprint: fingerprint });
+        if (library.kind === "gateway_ours" || library.kind === "gateway_drifted") {
+          let removed: ReturnType<typeof removeDesktop3pStandardPivot>;
+          try { removed = await settleConfigRoot(configRoot(), () => (ctx.deps.removeDesktop3pStandardPivot ?? removeDesktop3pStandardPivot)({ appliedFingerprint: readConfigForAdmittedMutation().claudeCode?.desktopProfile?.appliedFingerprint ?? null, replaceWhileEnabled: true })); }
+          catch (error) {
+            removed = { ok: false, changed: false, kind: "write_failed", libraryPath: library.libraryPath,
+              reason: error instanceof WindowsSecretAclSettleTimeoutError ? "acl_settlement_timeout" : "desktop_mutation_failed" };
+          }
+          if (!removed.ok && !removed.changed && applied.changed && !await rollbackDesktopFirstPartySettled(getConfigDir(), rollback).catch(() => false)) {
+            return postCommitRefusal(500, "claude-desktop", "write_failed",
+              "Gateway cleanup and first-party settings rollback did not complete.", { desiredEnabled });
+          }
+          const partialModeWarning = !removed.ok && removed.changed && !await persistDesktopModeMarker(ctx.config, "first-party")
+            ? " First-party is active but its mode marker was not saved." : "";
+          if (removed.kind === "cleanup_incomplete") {
+            return postCommitRefusal(500, "claude-desktop", "cleanup_incomplete",
+              "Claude Desktop now points at standard mode, but gateway credential cleanup is incomplete; the first-party connection remains active." + partialModeWarning,
+              { desiredEnabled, residualPaths: removed.residualPaths ?? [] });
+          }
+          if (!removed.ok) {
+            return postCommitRefusal(409, "claude-desktop", removed.reason === "metadata_unreadable" ? "metadata_unreadable" : "write_failed",
+              "The gateway profile could not be removed safely; the mode switch is incomplete." + partialModeWarning, { desiredEnabled });
+          }
+          gatewayRemoved = removed.changed;
+        }
+        const modeSaved = await persistDesktopModeMarker(ctx.config, "first-party");
+        modeCommitted = modeSaved;
+        const changed = applied.changed || gatewayRemoved;
+        // Picker mode is on by default in first-party; only a committed mode turns it on.
+        const picker = modeSaved && pickerPreferenceOn(loadConfig())
+          ? await ops.enableLocked({ persist: false, context: "server" })
+          : null;
+        return jsonResponse({
+          ok: true, clientId: "claude-desktop", changed, state: "current", desiredEnabled,
+          message: [
+            changed
+              ? "Claude Desktop integration enabled (first-party). Fully quit and reopen Claude Desktop."
+              : "Claude Desktop integration is already on.",
+            FIRST_PARTY_ACCOUNT_RISK.message,
+            picker ? pickerStateNote(picker) : "",
+            modeSaved ? "" : "The first-party mode marker could not be saved to config; status may report the mode as unsaved.",
+          ].filter(Boolean).join(" "),
+        } satisfies NativeToggleEnvelope);
+        } catch {
+          const retained = gatewayRemoved || modeCommitted;
+          const restored = retained || !applied.changed || await rollbackDesktopFirstPartySettled(getConfigDir(), rollback).catch(() => false);
+          return postCommitRefusal(500, "claude-desktop", "write_failed",
+            retained ? "First-party settings were applied; follow-up did not complete."
+              : restored ? "First-party settings were rolled back; Desktop enable intent remains saved." : "first-party settings rollback did not complete",
+            { desiredEnabled });
+        }
+      });
     }
 
     const fetchModels = ctx.deps.fetchAllModels ?? defaultFetchAllModels;
     try {
       const fetched = await fetchModels(current);
-      const latest = loadConfig();
-      const latestDesiredEnabled = latest.clientIntegrations?.["claude-desktop"] !== false;
-      if (!latestDesiredEnabled) {
-        return postCommitRefusal(409, "claude-desktop", "desired_state_changed",
-          "Claude Desktop enable was cancelled because the desired state changed to off.", { desiredEnabled: latestDesiredEnabled });
-      }
-      const routed = filterCatalogVisibleModels(fetched, latest).map(model => ({
-        provider: model.provider, id: model.id, contextWindow: model.contextWindow,
-      }));
-      const runtime = (ctx.deps.readRuntimePort ?? readRuntimePort)(process.pid);
-      const result = (ctx.deps.writeDesktop3pConfig ?? writeDesktop3pConfig)(
-        runtime?.port ?? latest.port,
-        [...desktopVisibleNativeSlugs(latest)],
-        routed,
-        latest.apiKeys?.[0]?.key,
-        "static",
-        latest.claudeCode?.desktopProfile,
-      );
-      if (!result.written) return postCommitRefusal(500, "claude-desktop", "write_failed", "Claude Desktop apply failed.", { desiredEnabled: latestDesiredEnabled });
-      return jsonResponse({
-        ok: true, clientId: "claude-desktop", changed: true, state: "current", desiredEnabled: latestDesiredEnabled,
-        message: "Claude Desktop integration enabled.",
-      } satisfies NativeToggleEnvelope);
+      return await runPickerTransition(current, async ops => {
+        let latest = loadConfig();
+        const latestDesiredEnabled = latest.clientIntegrations?.["claude-desktop"] !== false;
+        if (!latestDesiredEnabled) {
+          return postCommitRefusal(409, "claude-desktop", "desired_state_changed",
+            "Claude Desktop enable was cancelled because the desired state changed to off.", { desiredEnabled: latestDesiredEnabled });
+        }
+        // Picker mode belongs to first-party: stop terminating claude.ai before the gateway lands.
+        const pickerOff = await ops.disableLocked({ persist: false });
+        let writtenProfile: NonNullable<ManagementContext["config"]["claudeCode"]>["desktopProfile"];
+        const result = await settleConfigRoot(configRoot(), () => {
+          latest = readConfigForAdmittedMutation();
+          if (latest.clientIntegrations?.["claude-desktop"] === false) return null;
+          writtenProfile = latest.claudeCode?.desktopProfile;
+          const routed = filterCatalogVisibleModels(fetched, latest).map(model => ({ provider: model.provider, id: model.id, contextWindow: model.contextWindow }));
+          const runtime = (ctx.deps.readRuntimePort ?? readRuntimePort)(process.pid);
+          return (ctx.deps.writeDesktop3pConfig ?? writeDesktop3pConfig)(runtime?.port ?? latest.port,
+            [...desktopVisibleNativeSlugs(latest)], routed, latest.apiKeys?.[0]?.key, "static", writtenProfile, nativeContextLimits(latest));
+        });
+        if (result === null) return postCommitRefusal(409, "claude-desktop", "desired_state_changed", "Desktop enable was cancelled because desired state changed to off.", { desiredEnabled: false });
+        if (!result.written) return postCommitRefusal(500, "claude-desktop", "write_failed", "Claude Desktop apply failed.", { desiredEnabled: latestDesiredEnabled });
+        const committed = await settleConfigRoot(configRoot(), () => persistCommittedDesktopGateway(ctx.config, writtenProfile, result.fingerprint)).catch(() => {
+          return { ok: false, reason: "unavailable" } as const;
+        });
+        const stateWarning = committed.ok ? "" : " The committed gateway mode/profile state was not saved.";
+        const removed = await removeDesktopFirstPartySettled(loadConfig);
+        if (!removed.ok) return postCommitRefusal(500, "claude-desktop", "write_failed", "Gateway applied, but first-party settings cleanup did not complete." + stateWarning, { desiredEnabled: latestDesiredEnabled });
+        return jsonResponse({
+          ok: true, clientId: "claude-desktop", changed: true, state: "current", desiredEnabled: latestDesiredEnabled,
+          message: [
+            "Claude Desktop integration enabled.",
+            stateWarning,
+            removed.retainedFor === "cli" ? "Shared first-party settings remain for Claude Code CLI." : "",
+            pickerCleanupNote(pickerOff),
+          ].filter(Boolean).join(" "),
+        } satisfies NativeToggleEnvelope);
+      });
     } catch {
       return postCommitRefusal(500, "claude-desktop", "write_failed", "Claude Desktop apply failed.", { desiredEnabled });
     }
   })();
   try {
     return await claudeDesktopToggleFlight;
+  } catch (error) {
+    if (committedDesiredEnabled !== undefined) {
+      return postCommitRefusal(500, "claude-desktop", "write_failed",
+        error instanceof WindowsSecretAclSettleTimeoutError
+          ? "Claude Desktop intent was saved, but configuration cleanup or apply did not complete because config-directory ACL settlement timed out."
+          : "Claude Desktop intent was saved, but configuration cleanup or apply did not complete.",
+        { desiredEnabled: committedDesiredEnabled,
+          ...(error instanceof WindowsSecretAclSettleTimeoutError && resolveClaudeDesktopApplyMode(ctx.config, observeClaudeDesktopMode(ctx.config)) === "first-party"
+            ? { diagnostic: { stage: "ca", cause: "ETIMEDOUT" } as const } : {}) });
+    }
+    if (!(error instanceof WindowsSecretAclSettleTimeoutError)) throw error;
+    if (resolveClaudeDesktopApplyMode(ctx.config, observeClaudeDesktopMode(ctx.config)) === "first-party") {
+      return jsonResponse({ error: "native integration change failed", code: "native_integration_failed", clientId: "claude-desktop",
+        reason: "write_failed", message: "Config-directory ACL settlement timed out. Nothing was written.",
+        diagnostic: { stage: "ca", cause: "ETIMEDOUT" } }, 500);
+    }
+    return refusal(500, "claude-desktop", "write_failed", "Config-directory ACL settlement timed out. Nothing was written.");
   } finally {
     claudeDesktopToggleFlight = null;
   }
 }
 
-export async function handleNativeIntegrationRoutes(ctx: ManagementContext): Promise<Response | null> {
+function persistedIntentConfig(snapshot: ManagementContext["config"]): ManagementContext["config"] {
+  // Only the per-client intent is refreshed; every other field keeps the snapshot the
+  // rest of this request already reasons about.
+  try {
+    // No config file means no persisted intent: loadConfig would return defaults, which
+    // must not override the in-memory intent this request carries.
+    if (!existsSync(getConfigPath())) return snapshot;
+    return { ...snapshot, clientIntegrations: loadConfig().clientIntegrations };
+  } catch {
+    return snapshot;
+  }
+}
+
+async function handleNativeIntegrationRoutesUnlocked(ctx: NativeDecisionContext): Promise<Response | null> {
   const { req, url, config, deps } = ctx;
 
   if (url.pathname === "/api/native-integrations" && req.method === "GET") {
-    const { getConfigPath } = await import("../../config");
+    const codexConfigPath = join(getCodexHome(), "config.toml");
+    // The Codex, Grok and Claude Desktop toggles persist intent independently of the
+    // server's startup config snapshot. Read that intent once so the next dashboard
+    // refresh reflects a completed PUT; fall back to the snapshot if the file is unreadable.
+    const persisted = persistedIntentConfig(config);
     return jsonResponse({
-      clients: [claudeStatus(config, getConfigPath()), grokStatus(config), codexStatus(config, getConfigPath()), desktopStatus(config)],
+      clients: [claudeStatus(config, getConfigPath()), grokStatus(persisted), codexStatus(persisted, codexConfigPath), desktopStatus(persisted)],
     } satisfies NativeStatusListEnvelope);
   }
 
@@ -701,45 +1028,64 @@ export async function handleNativeIntegrationRoutes(ctx: ManagementContext): Pro
     }
 
     const enabled = body.enabled;
-    if (claudeCodeEnabled(config) === enabled) {
+    let changed = false;
+    const decisionRefusal = await commitNativeDecision(ctx, "claude", enabled, () => {
+      changed = claudeCodeEnabled(config) !== enabled;
+      if (!changed) return true;
+
+      /*
+       * Same block writer as PUT /api/claude-code: it stamps the migration sentinel.
+       * Toggling Claude ON is one of the two ways a block gets CREATED, so without the
+       * sentinel the next startServer would silently convert a user's Auto auth mode into
+       * a sticky manual subscription — a failure that surfaces nowhere near this route.
+       */
+      // Kept so a failed save leaves the shared in-memory config matching disk: otherwise a
+      // retry on the same object would read the unsaved value, take the repeated-OFF branch
+      // and prune agents while the persisted integration is still on.
+      const previousBlock = config.claudeCode === undefined ? undefined : structuredClone(config.claudeCode);
+      commitClaudeCodeBlock(config, { ...(config.claudeCode ?? {}), enabled });
+
+      /*
+       * `deps.` first: ManagementApiDeps carries this seam so route tests with an
+       * in-memory fixture cannot overwrite the developer's real OPENCODEX_HOME.
+       */
+      const persist = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
+      try {
+        persist(config);
+      } catch (error) {
+        // A published write already put the new value on disk; only an unpublished one rolls back.
+        if (!(error instanceof ConfigWritePublishedError)) {
+          if (previousBlock === undefined) delete config.claudeCode;
+          else config.claudeCode = previousBlock;
+        }
+        throw error;
+      }
+      return true;
+    });
+    if (decisionRefusal) return decisionRefusal;
+    if (!changed) {
+      // Repeated OFF also prunes definitions left by older versions.
+      if (!enabled) await ctx.syncClaudeAgentDefsBestEffort?.();
       return jsonResponse({
         ok: true, clientId: "claude", changed: false,
-        state: enabled ? "current" : "absent",
-        desiredEnabled: enabled,
+        state: enabled ? "current" : "absent", desiredEnabled: enabled,
         message: enabled ? "Claude inbound is already on" : "Claude inbound is already off",
       } satisfies NativeToggleEnvelope);
     }
 
-    const next = { ...(config.claudeCode ?? {}), enabled };
     /*
-     * Stamp the migration sentinel on every persist of this block, exactly as
-     * PUT /api/claude-code does (agent-settings-routes.ts:1068).
-     *
-     * The migration reads "a claudeCode block with no authMode" as a pre-upgrade
-     * subscriber and pins it to literal subscription. Toggling Claude ON is one
-     * of the two ways a block gets CREATED, so without this the next startServer
-     * would silently convert a user's Auto auth mode into a sticky manual
-     * subscription — a failure that surfaces nowhere near this route.
+     * The generated ~/.claude/agents/ocx-*.md definitions route through this proxy; a
+     * native Claude Code session that still loads them after OFF follows their
+     * placeholder model (issue #7968). Prune them now instead of waiting for a later
+     * launch or startup sync; the disabled reconcile removes only marker-owned regular
+     * files and needs no model discovery. ON keeps its existing launch/startup sync.
      */
-    if (!next.authModeMigratedAt) next.authModeMigratedAt = new Date().toISOString();
-    config.claudeCode = next;
+    if (!enabled) await ctx.syncClaudeAgentDefsBestEffort?.();
 
-    /*
-     * `deps.` first: ManagementApiDeps carries this seam so route tests with an
-     * in-memory fixture cannot overwrite the developer's real OPENCODEX_HOME.
-     */
-    const persist = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
-    try {
-      persist(config);
-    } catch (error) {
-      if (isConfigLockError(error)) {
-        return isLockContention(error)
-          ? refusal(409, "claude", "config_busy",
-              "Another process is saving the configuration right now. Try again in a moment.")
-          : refusal(500, "claude", "write_failed",
-              `The configuration lock could not be acquired: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      throw error;
+    let interceptReason = enabled && interceptStartRefusal(ctx) ? "intercept_start_forbidden" : null;
+    if (enabled && !interceptReason) {
+      const outcome = await ensureManagementClaudeIntercept(ctx);
+      if (!outcome.ok) interceptReason = outcome.reason;
     }
 
     return jsonResponse({
@@ -747,6 +1093,7 @@ export async function handleNativeIntegrationRoutes(ctx: ManagementContext): Pro
       state: enabled ? "current" : "absent",
       desiredEnabled: enabled,
       message: enabled ? "Claude inbound enabled" : "Claude inbound disabled",
+      interceptReason,
     } satisfies NativeToggleEnvelope);
   }
 
@@ -763,4 +1110,35 @@ export async function handleNativeIntegrationRoutes(ctx: ManagementContext): Pro
   }
 
   return null;
+}
+
+export async function handleNativeIntegrationRoutes(ctx: ManagementContext): Promise<Response | null> {
+  if (ctx.req.method !== "PUT" || !/^\/api\/native-integrations\/(claude|claude-desktop|codex|grok)$/.test(ctx.url.pathname)) {
+    return handleNativeIntegrationRoutesUnlocked(ctx);
+  }
+  if (ctx.config.runtimeRole === "client") return jsonResponse({ error: "Route decisions are owned by the Home", code: "link_child_read_only" }, 403);
+  const decisionProgress: { desiredEnabled?: boolean } = {};
+  try { return await settleConfigRoot(configRoot(), () => withLinkApply(() => handleNativeIntegrationRoutesUnlocked({ ...ctx, decisionProgress }))); }
+  catch (error) {
+    const clientId = ctx.url.pathname.split("/").at(-1) as NativeIntegrationClientId;
+    if (decisionProgress.desiredEnabled !== undefined) {
+      const busy = error instanceof LinkApplyBusyError || (isConfigLockError(error) && isConfigMutationContention(error));
+      const firstPartyTimeout = error instanceof WindowsSecretAclSettleTimeoutError && clientId === "claude-desktop"
+        && resolveClaudeDesktopApplyMode(ctx.config, observeClaudeDesktopMode(ctx.config)) === "first-party";
+      return postCommitRefusal(busy ? 409 : 500, clientId, busy ? "config_busy" : "write_failed",
+        "The native decision was saved, but applying it did not complete. Repair configuration storage if needed, then retry the same switch to reconcile and apply it.",
+        { desiredEnabled: decisionProgress.desiredEnabled,
+          diagnostic: firstPartyTimeout ? { stage: "ca", cause: "ETIMEDOUT" } : configFailureDiagnostic(error) });
+    }
+    if (error instanceof LinkApplyBusyError || (isConfigLockError(error) && isConfigMutationContention(error))) return refusal(409, clientId, "config_busy", "Another Home apply or config mutation is running. Nothing was written; retry in a moment.");
+    if (isConfigLockError(error)) return refusal(500, clientId, "write_failed",
+      "Configuration storage is unavailable. Inspect and repair it before retrying.", { diagnostic: configFailureDiagnostic(error) });
+    if (error instanceof WindowsSecretAclSettleTimeoutError) {
+      const clientId = ctx.url.pathname.split("/").at(-1) as NativeIntegrationClientId;
+      const firstParty = clientId === "claude-desktop" && resolveClaudeDesktopApplyMode(ctx.config, observeClaudeDesktopMode(ctx.config)) === "first-party";
+      return refusal(500, clientId, "write_failed", "Config ACL settlement timed out. Nothing was written; retry after it settles.",
+        firstParty ? { diagnostic: { stage: "ca", cause: "ETIMEDOUT" } } : {});
+    }
+    throw error;
+  }
 }

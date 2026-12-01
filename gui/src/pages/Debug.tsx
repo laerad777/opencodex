@@ -6,6 +6,8 @@ import { Notice } from "../ui";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
 import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
+import { createBoundedFetch } from "../bounded-fetch";
+import { startVisibilityPoll } from "../visibility-poll";
 import { DebugClaudeInboundPanel } from "./debug-claude-inbound-panel";
 import { DebugLogViewer } from "./debug-log-viewer";
 import { DebugPageHeader, DebugSettingsPanel } from "./debug-settings-panel";
@@ -144,17 +146,29 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
       controller.abort();
     };
     // Intentionally omit fetchLogs/entries — identity gate prevents switch storms.
+    // oxlint-disable-next-line react/react-compiler -- existing exhaustive-deps exception is intentional
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stream identity only
   }, [active, apiBase, stream, streamEnabled]);
 
-  const pollLogs = useEffectEvent((initial: boolean) => {
-    void fetchLogs(initial);
+  const pollInFlightRef = useRef(false);
+
+  // useEffectEvent keeps every tick on the LATEST fetchLogs (stream/apiBase identity)
+  // without re-arming the interval — dropping it would tail the old stream after a switch.
+  const pollTick = useEffectEvent(() => {
+    if (pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    const bounded = createBoundedFetch(10_000);
+    void fetchLogs(false, bounded.signal).finally(() => {
+      bounded.clear();
+      pollInFlightRef.current = false;
+    });
   });
 
   useEffect(() => {
     if (!active || !follow || !streamEnabled) return;
-    const interval = setInterval(() => pollLogs(false), 1000);
-    return () => clearInterval(interval);
+    // 1s tail poll: paused entirely while the tab is hidden; each tick is guarded
+    // and bounded so a hung request never stacks or pins the refreshing indicator.
+    return startVisibilityPoll(() => pollTick(), 1000);
   }, [active, follow, streamEnabled]);
 
   useEffect(() => {
@@ -201,15 +215,8 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
   };
 
   return (
-    <>
-      <DebugPageHeader
-        embedded={embedded}
-        refreshing={refreshing}
-        streamEnabled={streamEnabled}
-        follow={follow}
-        onRefresh={() => void fetchLogs(true)}
-        onFollowChange={setFollow}
-      />
+    <div className="debug-v2 flex min-w-0 flex-col gap-4 font-sans text-fg">
+      <DebugPageHeader embedded={embedded} />
 
       {/* A failed settings read is not a slow one. Both used to land in this single branch, so a
           500 looked like an endless load with no way to retry. */}
@@ -230,10 +237,8 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
         <DebugSettingsPanel
           debug={debug}
           debugBusy={debugBusy}
-          stream={stream}
           onSetFlag={(flag, enabled) => { void setDebugFlag(flag, enabled); }}
           onReset={() => { void resetDebug(); }}
-          onStreamChange={setStream}
         />
       )}
 
@@ -242,13 +247,18 @@ export default function Debug({ apiBase, embedded, active = true }: { apiBase: s
       {debug?.claude && <DebugClaudeInboundPanel entries={claudeEntries} />}
 
       <DebugLogViewer
-        debug={!!debug}
+        debug={debug}
         stream={stream}
         streamEnabled={streamEnabled}
         entries={entries}
+        refreshing={refreshing}
+        follow={follow}
         scrollContainerRef={scrollContainerRef}
         lineVirtualizer={lineVirtualizer}
+        onStreamChange={setStream}
+        onRefresh={() => void fetchLogs(true)}
+        onFollowChange={setFollow}
       />
-    </>
+    </div>
   );
 }

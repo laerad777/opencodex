@@ -1,6 +1,7 @@
 "use strict";
 
 const { assessSponsoredSurface } = require("./pr-sponsored-surface.cjs");
+const { assessCarryAttribution } = require("./pr-carry-attribution.cjs");
 
 const GENERATED_PREFIXES = [
   "gui/dist/",
@@ -86,28 +87,61 @@ function isTestPath(path) {
 // writing tests, weakening the gate everywhere it actually matters.
 //
 // Deliberately narrow: a single non-comment line anywhere in the file's patch
-// makes the whole file count as behavior again. Block-comment CONTINUATION
-// lines are recognized only in the common leading-asterisk form; anything more
-// clever than that reads as code and keeps the requirement.
+// makes the whole file count as behavior again. Block-comment state is tracked
+// line by line so #private fields and *generator methods are not mistaken
+// for comment text; anything ambiguous reads as code and keeps the requirement.
 function isCommentOnlyChange(patch) {
   if (typeof patch !== "string") return false;
-  const changed = patch
-    .split("\n")
-    .filter(
-      (line) =>
-        (line.startsWith("+") && !line.startsWith("+++")) ||
-        (line.startsWith("-") && !line.startsWith("---")),
-    )
-    .map((line) => line.slice(1).trim());
-  if (changed.length === 0) return false;
-  return changed.every(
-    (line) =>
+  let changed = 0;
+  let oldInBlockComment = false;
+  let newInBlockComment = false;
+
+  const isComment = (text, inBlockComment) => {
+    const line = text.trim();
+    const opensBlock = !inBlockComment && line.startsWith("/*");
+    const blockComment = inBlockComment || opensBlock;
+    const blockEnd = blockComment ? line.indexOf("*/", opensBlock ? 2 : 0) : -1;
+    // Only the conventional leading-asterisk continuation counts as comment text.
+    // A bare line after an opener may sit inside a string or template literal
+    // that merely contains "/*", so it stays behavior.
+    const continuation = inBlockComment && line.startsWith("*");
+    const comment =
       line === "" ||
       line.startsWith("//") ||
-      line.startsWith("/*") ||
-      line.startsWith("*") ||
-      line.startsWith("#"),
-  );
+      ((opensBlock || continuation) && (blockEnd === -1 || line.slice(blockEnd + 2).trim() === ""));
+    const nextInBlockComment = blockComment && blockEnd === -1;
+    return { comment, nextInBlockComment };
+  };
+
+  for (const diffLine of patch.split("\n")) {
+    if (diffLine.startsWith("@@")) {
+      oldInBlockComment = false;
+      newInBlockComment = false;
+      continue;
+    }
+    if (diffLine.startsWith("+++") || diffLine.startsWith("---")) continue;
+
+    const marker = diffLine[0];
+    if (marker !== "+" && marker !== "-" && marker !== " ") continue;
+    const text = diffLine.slice(1);
+    if (marker !== "-") {
+      const result = isComment(text, newInBlockComment);
+      newInBlockComment = result.nextInBlockComment;
+      if (marker === "+") {
+        changed += 1;
+        if (!result.comment) return false;
+      }
+    }
+    if (marker !== "+") {
+      const result = isComment(text, oldInBlockComment);
+      oldInBlockComment = result.nextInBlockComment;
+      if (marker === "-") {
+        changed += 1;
+        if (!result.comment) return false;
+      }
+    }
+  }
+  return changed > 0;
 }
 
 function hasEmptyCatch(lines) {
@@ -239,6 +273,8 @@ const HYGIENE_FAILURE_HINTS = {
     "An empty catch block was added. Handle, report, or deliberately propagate the error.",
   unsponsored_surface:
     "This changes an authentication, workflow, release-automation, or dependency surface. `MAINTAINERS.md` requires security review for these; ask a maintainer to apply `maintainer-sponsored` once they have reviewed it.",
+  missing_coauthor_credit:
+    "This pull request says it reimplements, supersedes, carries, or rebases another author's pull request, but no `Co-authored-by` trailer names that author. Prose in a commit body is not read by anything; the trailer is what GitHub counts. Add it to the description or a commit, or obtain `attribution-approved`.",
 };
 
 /**
@@ -253,7 +289,111 @@ const HYGIENE_GATE_LABELS = [
   "suppression-approved",
   "generated-change-approved",
   "dependency-change-approved",
+  "attribution-approved",
 ];
+
+/**
+ * Exception approvals vouch for one revision of the change. Each counts only
+ * while the head the hygiene workflow last recorded is still the head being
+ * evaluated and nothing has rewritten the branch since. Sponsorship
+ * (`maintainer-sponsored`) is about which surfaces change, not about one
+ * revision, so it is not head-bound.
+ */
+const HEAD_BOUND_APPROVAL_LABELS = [
+  "test-exception-approved",
+  "suppression-approved",
+  "generated-change-approved",
+  "dependency-change-approved",
+  "attribution-approved",
+];
+
+/** Issue events after which the head can point at an earlier commit again. */
+const HEAD_REWRITE_EVENTS = ["head_ref_force_pushed", "head_ref_restored"];
+
+const APPROVAL_RECORD_TOKEN = "pr-hygiene-approvals";
+const APPROVAL_RECORD_LINE = /^<!-- pr-hygiene-approvals (\{.*\}) -->$/;
+const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function isRewriteCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Read the head binding the hygiene workflow wrote as the last line of its
+ * own section. The token must occur exactly once in `source` and sit on that
+ * last line, so echoed text (a changed path can contain newlines) can only
+ * make the record unreadable, never stand in for it.
+ * @returns {{ head: string, headRewrites: number | null } | null}
+ */
+function parseApprovalRecord(source) {
+  if (typeof source !== "string") return null;
+  if (source.split(APPROVAL_RECORD_TOKEN).length !== 2) return null;
+  const lines = source.split("\n").map((line) => line.trim()).filter(Boolean);
+  const match = lines.at(-1)?.match(APPROVAL_RECORD_LINE);
+  if (!match) return null;
+  let value;
+  try {
+    value = JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  if (Object.keys(value).sort().join(",") !== "head,headRewrites") return null;
+  if (typeof value.head !== "string" || !FULL_SHA.test(value.head)) return null;
+  if (value.headRewrites !== null && !isRewriteCount(value.headRewrites)) return null;
+  return { head: value.head, headRewrites: value.headRewrites };
+}
+
+/** `headRewrites` is null when the history read failed: nothing is confirmed. */
+function formatApprovalRecord({ head, headRewrites }) {
+  const value = { head, headRewrites: isRewriteCount(headRewrites) ? headRewrites : null };
+  return "<!-- " + APPROVAL_RECORD_TOKEN + " " + JSON.stringify(value) + " -->";
+}
+
+function countHeadRewrites(events) {
+  return (events ?? []).filter((entry) => HEAD_REWRITE_EVENTS.includes(entry?.event)).length;
+}
+
+function presentHeadBoundApprovals(labels) {
+  return HEAD_BOUND_APPROVAL_LABELS.filter((label) => labels.includes(label));
+}
+
+/** True when a current rewrite count could still confirm an approval. */
+function needsHeadRewriteCount({ labels = [], headSha, record = null, eventAction }) {
+  return (
+    eventAction !== "synchronize" &&
+    record !== null &&
+    record.head === headSha &&
+    isRewriteCount(record.headRewrites) &&
+    presentHeadBoundApprovals(labels).length > 0
+  );
+}
+
+/**
+ * Split the head-bound approvals on the pull request into the ones that still
+ * describe the evaluated head and the ones that do not. They are kept only
+ * when the last recorded evaluation saw this same head and the rewrite count,
+ * read before that evaluation's snapshot and again after this one's, has not
+ * changed. Without a rewrite, fast-forward pushes cannot bring the recorded
+ * head back, so the head has not moved since that evaluation, which removed
+ * every approval it could not confirm. A synchronize event, a missing record,
+ * or an unknown count confirms nothing.
+ * @returns {{ kept: string[], stale: string[] }}
+ */
+function reconcileHeadBoundApprovals({
+  labels = [],
+  headSha,
+  record = null,
+  eventAction,
+  headRewriteCount = null,
+}) {
+  const present = presentHeadBoundApprovals(labels);
+  const current =
+    needsHeadRewriteCount({ labels, headSha, record, eventAction }) &&
+    isRewriteCount(headRewriteCount) &&
+    headRewriteCount === record.headRewrites;
+  return current ? { kept: present, stale: [] } : { kept: [], stale: present };
+}
 
 /**
  * Combine patch-hygiene and sponsored-surface failures into one list so the
@@ -263,6 +403,11 @@ function collectDeterministicHygieneFailures({
   files = [],
   labels = [],
   authorHasPushPermission = false,
+  prAuthorLogin = "",
+  title = "",
+  body = "",
+  commits = [],
+  referencedAuthors = {},
 }) {
   // Renames must keep the source path: moving a restricted file to a
   // non-restricted destination must not drop the sponsorship requirement.
@@ -281,6 +426,16 @@ function collectDeterministicHygieneFailures({
       changedFiles,
       labels,
     }),
+    // Reads the pull request's text rather than its diff: a carry declares
+    // itself in prose, and the trailer it needs lives in the same place.
+    ...assessCarryAttribution({
+      prAuthorLogin,
+      title,
+      body,
+      commits,
+      labels,
+      referencedAuthors,
+    }),
   ];
 }
 
@@ -288,6 +443,10 @@ module.exports = {
   addedLines,
   assessHygiene,
   collectDeterministicHygieneFailures,
+  countHeadRewrites,
+  formatApprovalRecord,
+  HEAD_BOUND_APPROVAL_LABELS,
+  HEAD_REWRITE_EVENTS,
   HYGIENE_FAILURE_HINTS,
   HYGIENE_GATE_LABELS,
   hasEmptyCatch,
@@ -295,6 +454,9 @@ module.exports = {
   isBehaviorPath,
   isGeneratedPath,
   isTestPath,
+  needsHeadRewriteCount,
+  parseApprovalRecord,
+  reconcileHeadBoundApprovals,
   resultLines,
   resultLinesByHunk,
 };

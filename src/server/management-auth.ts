@@ -1,4 +1,13 @@
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  LOCAL_ASIDE_SYNC_CAPABILITY_HEADER,
+  LOCAL_ASIDE_SYNC_EXPECTED_PID_HEADER,
+  LOCAL_ASIDE_SYNC_EXPIRES_AT_HEADER,
+  LOCAL_ASIDE_SYNC_NONCE_HEADER,
+  LOCAL_ASIDE_SYNC_PATH,
+  parseExpectedLocalAsideSyncPid,
+  verifyLocalAsideSyncCapability,
+} from "../lib/local-aside-sync-contract";
 import {
   chmodSync,
   closeSync,
@@ -12,7 +21,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { adminApiTokenFilePath } from "../lib/admin-secrets";
+import { adminApiTokenFilePath, opencodeCatalogToken } from "../lib/admin-secrets";
+import {
+  LOCAL_MANAGEMENT_CAPABILITY_HEADER,
+  LOCAL_MANAGEMENT_CAPABILITY_EXPIRES_AT_HEADER,
+  LOCAL_MANAGEMENT_EXPECTED_PID_HEADER,
+  LOCAL_MANAGEMENT_NONCE_HEADER,
+  parseExpectedLocalManagementPid,
+  verifyLocalManagementReadCapability,
+} from "../lib/local-management-capability";
 import {
   SYSTEM_RESTART_CAPABILITY_HEADER,
   SYSTEM_RESTART_EXPECTED_PID_HEADER,
@@ -21,29 +38,62 @@ import {
   parseExpectedSystemRestartPid,
   verifySystemRestartCapability,
 } from "../lib/system-restart-contract";
+import {
+  LOCAL_PROVIDER_RELOAD_CAPABILITY_HEADER,
+  LOCAL_PROVIDER_RELOAD_EXPECTED_PID_HEADER,
+  LOCAL_PROVIDER_RELOAD_EXPIRES_AT_HEADER,
+  LOCAL_PROVIDER_RELOAD_NAME_HEADER,
+  LOCAL_PROVIDER_RELOAD_NONCE_HEADER,
+  LOCAL_PROVIDER_RELOAD_PATH,
+  parseExpectedLocalProviderReloadPid,
+  verifyLocalProviderReloadCapability,
+} from "../lib/local-provider-reload-contract";
+import {
+  GUI_PAIR_BROWSER_ORIGIN_HEADER,
+  GUI_PAIR_CAPABILITY_HEADER,
+  GUI_PAIR_EXPECTED_PID_HEADER,
+  GUI_PAIR_EXPIRES_AT_HEADER,
+  GUI_PAIR_NONCE_HEADER,
+  GUI_PAIR_PATH,
+  DESKTOP_GUI_PAIR_PATH,
+  parseExpectedGuiPairPid,
+  verifyGuiPairCapability,
+} from "../lib/gui-pair-capability";
 import { forgetEphemeralSecretPath, forgetHardenedSecretPath, hardenSecretDir, hardenSecretPath } from "../lib/windows-secret-acl";
 import type { OcxConfig } from "../types";
 import {
-  isAllowedManagementOrigin,
-  isApiAuthRequired,
   isDataPlaneAdmissionSecret,
-  isLoopbackHostname,
-  managementRequestOrigin,
-  parseHttpHost,
 } from "./auth-cors";
+import {
+  authorizeGuiSessionRequest,
+  issueGuiSession as issueGuiSessionFromState,
+  type GuiPairingGrantRecord,
+  type GuiSessionBootstrap,
+  type GuiSessionRecord,
+  type GuiSessionRequestContext,
+} from "./gui-session";
+import { hasLocalDesktopSnapshotCapability } from "./local-desktop-snapshot-auth";
+import { forgetGuiDevice, rememberGuiDevice, rememberedGuiSessionIsCurrent, resumeGuiDevice } from "./persistent-gui-session";
+import { hasLocalAccountSwitchCapability } from "./local-account-switch-auth";
+import { authorizationCredential } from "../lib/authorization-scheme";
+import { authorizeDesktopSession, desktopSessionAuthorized } from "./gui-desktop-authorization";
+import { HUB_RELAY_TOKEN_PREFIX } from "../remote/hub-management-relay";
+import { admitHubRelayRead } from "./hub-relay-auth";
 
-const GUI_SESSION_TTL_MS = 5 * 60_000;
-const GUI_SESSION_LIMIT = 128;
+export type { GuiSessionBootstrap, GuiSessionRequestContext } from "./gui-session";
 
-interface GuiSessionRecord {
-  csrfToken: string;
-  origin: string;
-  expiresAt: number;
-}
-
-export interface GuiSessionBootstrap extends GuiSessionRecord {
-  token: string;
-}
+const LOCAL_READ_REPLAY_LIMIT = 256;
+const consumedLocalReadCapabilities = new Map<string, number>();
+const admittedLocalReadRequests = new WeakSet<Request>();
+const LOCAL_PROVIDER_RELOAD_REPLAY_LIMIT = 256;
+const consumedLocalProviderReloadCapabilities = new Map<string, number>();
+const admittedLocalProviderReloadRequests = new WeakSet<Request>();
+const consumedLocalAsideSyncCapabilities = new Map<string, number>();
+const admittedLocalAsideSyncRequests = new WeakSet<Request>();
+const GUI_PAIR_REPLAY_LIMIT = 256;
+const consumedGuiPairCapabilities = new Map<string, number>();
+const admittedGuiPairRequests = new WeakSet<Request>();
+const admittedManagementRequests = new WeakMap<Request, ManagementPrincipal>();
 
 export type ManagementAuthState =
   | {
@@ -51,6 +101,7 @@ export type ManagementAuthState =
     token: string;
     source: "environment" | "file";
     sessions: Map<string, GuiSessionRecord>;
+    pairingGrants: Map<string, GuiPairingGrantRecord>;
   }
   | { available: false; reason: string };
 
@@ -177,7 +228,7 @@ function ready(token: string, source: "environment" | "file", config: OcxConfig)
   if (isDataPlaneAdmissionSecret(token, config)) {
     return fail("management credential conflicts with a data-plane credential");
   }
-  return { available: true, token, source, sessions: new Map() };
+  return { available: true, token, source, sessions: new Map(), pairingGrants: new Map() };
 }
 
 export function initializeManagementAuthState(config: OcxConfig): ManagementAuthState {
@@ -208,41 +259,91 @@ function equalSecret(actual: string, expected: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-function removeExpiredSessions(state: Extract<ManagementAuthState, { available: true }>, now = Date.now()): void {
-  for (const [token, session] of state.sessions) {
-    if (session.expiresAt <= now) state.sessions.delete(token);
-  }
-}
-
-function randomSessionSecret(prefix: "ocx_session_"): string {
-  return `${prefix}${randomBytes(32).toString("base64url")}`;
-}
-
 export function issueGuiSession(
   req: Request,
   config: OcxConfig,
   state: ManagementAuthState,
+  context?: GuiSessionRequestContext,
 ): GuiSessionBootstrap | null {
-  if (isApiAuthRequired(config) || !state.available || req.method !== "GET" || !isAllowedManagementOrigin(req, config)) return null;
-  const host = parseHttpHost(req.headers.get("Host"));
-  if (!host || !isLoopbackHostname(host.hostname)) return null;
-  const origin = managementRequestOrigin(req, config);
-  if (!origin) return null;
-  const now = Date.now();
-  removeExpiredSessions(state, now);
-  while (state.sessions.size >= GUI_SESSION_LIMIT) {
-    const oldest = state.sessions.keys().next().value as string | undefined;
-    if (!oldest) break;
-    state.sessions.delete(oldest);
+  if (!state.available) return null;
+  return resumeGuiDevice(req, config, state, context?.now) ?? issueGuiSessionFromState(req, config, state, context);
+}
+
+/** Returns the recorded issuance for the session that authorized this request. */
+export function managementSessionIssuance(
+  req: Request,
+  state: ManagementAuthState,
+): import("./gui-session").GuiSessionIssuance | null {
+  if (!state.available) return null;
+  const credential = requestManagementCredential(req);
+  if (!credential || equalSecret(credential, state.token)) return null;
+  return state.sessions.get(credential)?.issuance ?? null;
+}
+
+export interface ManagementSessionControl {
+  rememberDevice?(req: Request, config: OcxConfig): ReturnType<typeof rememberGuiDevice>;
+  forgetDevice?(req: Request, config: OcxConfig): string | null;
+  canMutateLocalDesktop?(req: Request, config: OcxConfig): boolean;
+  authorizeLocalDesktop?(req: Request, config: OcxConfig, grant: string): boolean;
+  revokeCurrent(req: Request): boolean;
+  /** Revalidate a long-lived request against current authority, without cached admission or renewal. */
+  isCurrent(req: Request, config: OcxConfig): boolean;
+  /** Prove that the current browser session came from the operator-mediated pairing flow. */
+  isPaired(req: Request, config: OcxConfig): boolean;
+  /** Revalidate independent session authority before disclosing stored data keys. */
+  canRevealDataKeys?(req: Request, config: OcxConfig): boolean;
+}
+
+export function createManagementSessionControl(state: ManagementAuthState): ManagementSessionControl {
+  function currentSession(req: Request, config: OcxConfig): GuiSessionRecord | null {
+    if (!state.available) return null;
+    const adminToken = state.token;
+    const credential = requestManagementCredential(req);
+    if (!credential || equalSecret(credential, adminToken)) return null;
+    const session = state.sessions.get(credential);
+    if (!session || !rememberedGuiSessionIsCurrent(req, config, state, session)) return null;
+    // Reuse the full origin/expiry/CSRF predicate against the current record, but
+    // isolate its sliding-expiry mutation: authority checks are not browser activity.
+    return authorizeGuiSessionRequest(req, config, {
+      sessions: new Map([[credential, { ...session }]]),
+      pairingGrants: state.pairingGrants,
+    }).ok ? session : null;
   }
-  const token = randomSessionSecret("ocx_session_");
-  const session: GuiSessionRecord = {
-    csrfToken: randomBytes(32).toString("base64url"),
-    origin,
-    expiresAt: now + GUI_SESSION_TTL_MS,
+  return {
+    rememberDevice(req, config) { return state.available ? rememberGuiDevice(req, config, state) : null; },
+    forgetDevice(req, config) { return state.available ? forgetGuiDevice(req, config, state) : null; },
+    canMutateLocalDesktop(req, config): boolean {
+      const session = state.available ? state.sessions.get(requestManagementCredential(req) ?? "") : undefined;
+      return !!session && desktopSessionAuthorized(req, config, session) && currentSession(req, config) === session;
+    },
+    authorizeLocalDesktop(req, config, grant): boolean {
+      const session = currentSession(req, config);
+      return !!session && state.available && authorizeDesktopSession(req, config, state, session, grant);
+    },
+    isCurrent(req: Request, config: OcxConfig): boolean {
+      if (!state.available) return false;
+      const credential = requestManagementCredential(req);
+      if (!credential) return false;
+      if (equalSecret(credential, state.token)) return true;
+      return currentSession(req, config) !== null;
+    },
+    isPaired(req: Request, config: OcxConfig): boolean {
+      return currentSession(req, config)?.issuance === "pairing";
+    },
+    canRevealDataKeys(req: Request, config: OcxConfig): boolean {
+      const issuance = currentSession(req, config)?.issuance;
+      return issuance === "pairing" || issuance === "tailscale-identity";
+    },
+    revokeCurrent(req: Request): boolean {
+      if (!state.available) return false;
+      const credential = requestManagementCredential(req);
+      if (!credential) return false;
+      for (const token of state.sessions.keys()) {
+        if (equalSecret(credential, token)) return state.sessions.delete(token);
+      }
+      return false;
+    },
   };
-  state.sessions.set(token, session);
-  return { token, ...session };
 }
 
 /**
@@ -253,10 +354,22 @@ export function issueGuiSession(
  * minted for a browser, and it only authorizes a mutation after the origin and the
  * per-session CSRF token match. Consent-bearing routes must key off this value
  * rather than off request headers, which the token holder can forge freely.
- * `system-restart-capability` is a process-scoped HMAC accepted only for the exact
- * restart route and bound to the current process PID and listening port.
+ * The capability principals are process-scoped HMACs bound to the current process
+ * PID and listening port. Local reads are accepted only for allowlisted GET paths;
+ * snapshot, restart and provider reload use separate contracts for their exact POSTs.
  */
-export type ManagementPrincipal = "admin-token" | "gui-session" | "system-restart-capability";
+export type ManagementPrincipal =
+  | "admin-token"
+  | "hub-relay-read"
+  | "opencode-catalog-token"
+  | "gui-session"
+  | "gui-pair-capability"
+  | "local-read-capability"
+  | "local-desktop-snapshot-capability"
+  | "local-account-switch-capability"
+  | "local-provider-reload-capability"
+  | "local-aside-sync-capability"
+  | "system-restart-capability";
 
 export interface LocalManagementAuthContext {
   attestationSecret: string;
@@ -291,6 +404,217 @@ function hasSystemRestartCapability(
   );
 }
 
+function hasLocalReadCapability(
+  req: Request,
+  local: LocalManagementAuthContext | undefined,
+): boolean {
+  // requireManagementAuth and managementPrincipal inspect the same Request in
+  // sequence. Preserve that one admission without accepting a replayed request.
+  if (admittedLocalReadRequests.has(req)) return true;
+  if (!local || req.method !== "GET") return false;
+  let url: URL;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return false;
+  }
+  const expectedPid = parseExpectedLocalManagementPid(
+    req.headers.get(LOCAL_MANAGEMENT_EXPECTED_PID_HEADER),
+  );
+  if (expectedPid.kind !== "present" || expectedPid.pid !== local.pid) return false;
+  const expiresAtRaw = req.headers.get(LOCAL_MANAGEMENT_CAPABILITY_EXPIRES_AT_HEADER);
+  if (!expiresAtRaw || !/^[1-9]\d*$/.test(expiresAtRaw)) return false;
+  const expiresAt = Number(expiresAtRaw);
+  if (!Number.isSafeInteger(expiresAt)) return false;
+  const capability = req.headers.get(LOCAL_MANAGEMENT_CAPABILITY_HEADER);
+  const now = Date.now();
+  if (!verifyLocalManagementReadCapability(
+    local.attestationSecret,
+    req.headers.get(LOCAL_MANAGEMENT_NONCE_HEADER),
+    req.method,
+    // The query is signed into the capability, so a grant for one range cannot be replayed
+    // against another — the grant stays exactly as narrow as the request it was minted for.
+    url.pathname + url.search,
+    local.pid,
+    local.port,
+    expiresAt,
+    capability,
+    now,
+  )) return false;
+  for (const [consumed, retainedUntil] of consumedLocalReadCapabilities) {
+    if (retainedUntil <= now) consumedLocalReadCapabilities.delete(consumed);
+  }
+  if (!capability || consumedLocalReadCapabilities.has(capability)) return false;
+  if (consumedLocalReadCapabilities.size >= LOCAL_READ_REPLAY_LIMIT) return false;
+  consumedLocalReadCapabilities.set(capability, expiresAt);
+  admittedLocalReadRequests.add(req);
+  return true;
+}
+
+function hasLocalProviderReloadCapability(
+  req: Request,
+  local: LocalManagementAuthContext | undefined,
+): boolean {
+  if (admittedLocalProviderReloadRequests.has(req)) return true;
+  if (!local || req.method !== "POST") return false;
+  let url: URL;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return false;
+  }
+  if (url.pathname !== LOCAL_PROVIDER_RELOAD_PATH || url.search !== "") return false;
+  const contentLength = req.headers.get("content-length");
+  if (contentLength !== "0" || req.headers.has("transfer-encoding")) return false;
+  const expectedPid = parseExpectedLocalProviderReloadPid(
+    req.headers.get(LOCAL_PROVIDER_RELOAD_EXPECTED_PID_HEADER),
+  );
+  if (expectedPid.kind !== "present" || expectedPid.pid !== local.pid) return false;
+  const expiresAtRaw = req.headers.get(LOCAL_PROVIDER_RELOAD_EXPIRES_AT_HEADER);
+  if (!expiresAtRaw || !/^[1-9]\d*$/.test(expiresAtRaw)) return false;
+  const expiresAt = Number(expiresAtRaw);
+  if (!Number.isSafeInteger(expiresAt)) return false;
+  const name = req.headers.get(LOCAL_PROVIDER_RELOAD_NAME_HEADER);
+  const capability = req.headers.get(LOCAL_PROVIDER_RELOAD_CAPABILITY_HEADER);
+  const now = Date.now();
+  if (!verifyLocalProviderReloadCapability(
+    local.attestationSecret,
+    req.headers.get(LOCAL_PROVIDER_RELOAD_NONCE_HEADER),
+    req.method,
+    url.pathname,
+    name,
+    local.pid,
+    local.port,
+    expiresAt,
+    capability,
+    now,
+  )) return false;
+  for (const [consumed, retainedUntil] of consumedLocalProviderReloadCapabilities) {
+    if (retainedUntil <= now) consumedLocalProviderReloadCapabilities.delete(consumed);
+  }
+  if (!capability || consumedLocalProviderReloadCapabilities.has(capability)) return false;
+  if (consumedLocalProviderReloadCapabilities.size >= LOCAL_PROVIDER_RELOAD_REPLAY_LIMIT) return false;
+  consumedLocalProviderReloadCapabilities.set(capability, expiresAt);
+  admittedLocalProviderReloadRequests.add(req);
+  return true;
+}
+
+function hasLocalAsideSyncCapability(req: Request, local: LocalManagementAuthContext | undefined): boolean {
+  if (admittedLocalAsideSyncRequests.has(req)) return true;
+  if (!local || req.method !== "POST") return false;
+  let url: URL;
+  try { url = new URL(req.url); } catch { return false; }
+  if (url.pathname !== LOCAL_ASIDE_SYNC_PATH || url.search !== "") return false;
+  if (parseExpectedLocalAsideSyncPid(req.headers.get(LOCAL_ASIDE_SYNC_EXPECTED_PID_HEADER)) !== local.pid) return false;
+  const expiresAt = Number(req.headers.get(LOCAL_ASIDE_SYNC_EXPIRES_AT_HEADER));
+  if (!Number.isSafeInteger(expiresAt)) return false;
+  const capability = req.headers.get(LOCAL_ASIDE_SYNC_CAPABILITY_HEADER);
+  const now = Date.now();
+  if (!verifyLocalAsideSyncCapability(local.attestationSecret, req.headers.get(LOCAL_ASIDE_SYNC_NONCE_HEADER), req.method, url.pathname, local.pid, local.port, expiresAt, capability, now)) return false;
+  for (const [used, until] of consumedLocalAsideSyncCapabilities) if (until <= now) consumedLocalAsideSyncCapabilities.delete(used);
+  if (!capability || consumedLocalAsideSyncCapabilities.has(capability) || consumedLocalAsideSyncCapabilities.size >= 256) return false;
+  consumedLocalAsideSyncCapabilities.set(capability, expiresAt);
+  admittedLocalAsideSyncRequests.add(req);
+  return true;
+}
+
+function hasGuiPairCapability(
+  req: Request,
+  local: LocalManagementAuthContext | undefined,
+): boolean {
+  if (admittedGuiPairRequests.has(req)) return true;
+  if (!local || req.method !== "POST") return false;
+  let url: URL;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return false;
+  }
+  if ((url.pathname !== GUI_PAIR_PATH && url.pathname !== DESKTOP_GUI_PAIR_PATH) || url.search !== "") return false;
+  const contentLength = req.headers.get("content-length");
+  if (contentLength !== "0" || req.headers.has("transfer-encoding")) return false;
+  const expectedPid = parseExpectedGuiPairPid(req.headers.get(GUI_PAIR_EXPECTED_PID_HEADER));
+  if (expectedPid.kind !== "present" || expectedPid.pid !== local.pid) return false;
+  const expiresAtRaw = req.headers.get(GUI_PAIR_EXPIRES_AT_HEADER);
+  if (!expiresAtRaw || !/^[1-9]\d*$/.test(expiresAtRaw)) return false;
+  const expiresAt = Number(expiresAtRaw);
+  if (!Number.isSafeInteger(expiresAt)) return false;
+  const capability = req.headers.get(GUI_PAIR_CAPABILITY_HEADER);
+  const now = Date.now();
+  if (!verifyGuiPairCapability(
+    local.attestationSecret,
+    req.headers.get(GUI_PAIR_NONCE_HEADER),
+    req.method,
+    url.pathname,
+    req.headers.get(GUI_PAIR_BROWSER_ORIGIN_HEADER),
+    local.pid,
+    local.port,
+    expiresAt,
+    capability,
+    now,
+  )) return false;
+  for (const [consumed, retainedUntil] of consumedGuiPairCapabilities) {
+    if (retainedUntil <= now) consumedGuiPairCapabilities.delete(consumed);
+  }
+  if (!capability) return false;
+  const capabilityDigest = createHash("sha256").update(capability).digest("base64url");
+  if (consumedGuiPairCapabilities.has(capabilityDigest)) return false;
+  if (consumedGuiPairCapabilities.size >= GUI_PAIR_REPLAY_LIMIT) return false;
+  consumedGuiPairCapabilities.set(capabilityDigest, expiresAt);
+  admittedGuiPairRequests.add(req);
+  return true;
+}
+
+function requestManagementCredential(req: Request): string | null {
+  return req.headers.get("x-opencodex-api-key")?.trim()
+    || authorizationCredential(req.headers)
+    || null;
+}
+
+function isOpencodeCatalogRequest(req: Request): boolean {
+  if (req.method !== "GET") return false;
+  try {
+    const url = new URL(req.url);
+    return url.pathname === "/api/models" && url.search === "";
+  } catch {
+    return false;
+  }
+}
+
+function resolveManagementAdmission(
+  req: Request,
+  state: ManagementAuthState,
+  config?: OcxConfig,
+  local?: LocalManagementAuthContext,
+): ManagementPrincipal | null {
+  const actual = requestManagementCredential(req);
+  if (actual?.startsWith(HUB_RELAY_TOKEN_PREFIX)) {
+    return state.available && config && admitHubRelayRead(state, req, config, actual) ? "hub-relay-read" : null;
+  }
+  const cached = admittedManagementRequests.get(req);
+  if (cached) return cached;
+  let principal: ManagementPrincipal | null = null;
+  if (hasSystemRestartCapability(req, local)) principal = "system-restart-capability";
+  else if (hasLocalAsideSyncCapability(req, local)) principal = "local-aside-sync-capability";
+  else if (hasLocalProviderReloadCapability(req, local)) principal = "local-provider-reload-capability";
+  else if (hasLocalDesktopSnapshotCapability(req, local)) principal = "local-desktop-snapshot-capability";
+  else if (hasLocalAccountSwitchCapability(req, local)) principal = "local-account-switch-capability";
+  else if (hasLocalReadCapability(req, local)) principal = "local-read-capability";
+  else if (hasGuiPairCapability(req, local)) principal = "gui-pair-capability";
+  else if (state.available) {
+    if (actual && equalSecret(actual, state.token)) principal = "admin-token";
+    else if (actual && isOpencodeCatalogRequest(req) && equalSecret(actual, opencodeCatalogToken(state.token))) {
+      principal = "opencode-catalog-token";
+    }
+    else if (config) {
+      const admission = authorizeGuiSessionRequest(req, config, state);
+      if (admission.ok && rememberedGuiSessionIsCurrent(req, config, state, admission.session, "logout")) principal = "gui-session";
+    }
+  }
+  if (principal) admittedManagementRequests.set(req, principal);
+  return principal;
+}
+
 /**
  * The principal for a request that already passed `requireManagementAuth`. Kept as a
  * separate resolution (rather than a changed return type) so every existing caller
@@ -304,15 +628,7 @@ export function managementPrincipal(
   config?: OcxConfig,
   local?: LocalManagementAuthContext,
 ): ManagementPrincipal | null {
-  if (hasSystemRestartCapability(req, local)) return "system-restart-capability";
-  if (!state.available) return null;
-  const actual = req.headers.get("x-opencodex-api-key")?.trim()
-    || req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim();
-  if (!actual) return null;
-  if (equalSecret(actual, state.token)) return "admin-token";
-  if (!config) return null;
-  removeExpiredSessions(state);
-  return state.sessions.has(actual) ? "gui-session" : null;
+  return resolveManagementAdmission(req, state, config, local);
 }
 
 export function requireManagementAuth(
@@ -321,33 +637,13 @@ export function requireManagementAuth(
   config?: OcxConfig,
   local?: LocalManagementAuthContext,
 ): Response | null {
-  if (hasSystemRestartCapability(req, local)) return null;
+  if (resolveManagementAdmission(req, state, config, local)) return null;
   if (!state.available) {
     return Response.json({
       error: "management API unavailable",
       reason: state.reason,
       hint: "Set OPENCODEX_ADMIN_AUTH_TOKEN to bypass file-backed admin token ACL hardening",
     }, { status: 503 });
-  }
-  const actual = req.headers.get("x-opencodex-api-key")?.trim()
-    || req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim();
-  if (actual && equalSecret(actual, state.token)) return null;
-  if (actual && config) {
-    removeExpiredSessions(state);
-    const session = state.sessions.get(actual);
-    if (session) {
-      const requestOrigin = managementRequestOrigin(req, config);
-      const claimedOrigin = req.headers.get("x-opencodex-gui-origin");
-      const browserOrigin = req.headers.get("Origin");
-      const sameOrigin = requestOrigin === session.origin
-        && claimedOrigin === session.origin
-        && (!browserOrigin || browserOrigin === session.origin);
-      const safeMethod = req.method === "GET" || req.method === "HEAD";
-      const csrf = req.headers.get("x-opencodex-csrf-token")?.trim();
-      if (sameOrigin && (safeMethod || (browserOrigin === session.origin && !!csrf && equalSecret(csrf, session.csrfToken)))) {
-        return null;
-      }
-    }
   }
   return Response.json({ error: "opencodex admin token required" }, { status: 401 });
 }

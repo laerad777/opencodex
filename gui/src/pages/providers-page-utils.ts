@@ -1,3 +1,4 @@
+import { anthropicInstanceRowShapeMatches, isAnthropicInstanceId } from "../../../src/providers/anthropic-instance-id";
 import type { AccountLoginRow, AccountLoginStatus } from "../components/provider-catalog/ProviderCatalog";
 import type { TFn } from "../i18n/shared";
 import { formatProviderDisplayName } from "../provider-icons";
@@ -16,8 +17,10 @@ export function buildAddModalAccountRows(
         id: name,
         label: formatProviderDisplayName(name, t),
         kind: "codex" as const,
-        href: "#codex-auth",
+        href: "#codex-set",
       })),
+    ...Object.entries(config.providers).filter(([, row]) => row.adapter === "agy-acp")
+      .map(([id]) => ({ id, label: formatProviderDisplayName(id, t), kind: "agy" as const, statusLabel: t("agyAccounts.hint") })),
     ...oauthProviders
       .toSorted((a, b) => a.localeCompare(b))
       .map(id => ({ id, label: oauthLabel(id), kind: "oauth" as const })),
@@ -34,6 +37,12 @@ export function buildAccountLoginStatus(
     for (const [name, prov] of Object.entries(config.providers)) {
       if (prov.authMode === "forward") accountLoginStatus[name] = codexStatus;
     }
+  }
+  for (const [name, status] of Object.entries(accountLoginStatus)) {
+    if (!isAnthropicInstanceId(name) || !anthropicInstanceRowShapeMatches(name, config.providers[name])) continue;
+    const publicStatus = { ...status };
+    delete publicStatus.email;
+    accountLoginStatus[name] = publicStatus;
   }
   return accountLoginStatus;
 }

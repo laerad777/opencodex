@@ -1,56 +1,31 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { navigateHash, normalizeHashPath } from "../hash-routing";
-import { useT, type TKey } from "../i18n/shared";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { navigateHash } from "../hash-routing";
+import { canonicalHashPath } from "../app-routing";
+import { useT } from "../i18n/shared";
+import ClientMark from "../components/ClientMark";
+import { INTEGRATION_MARKS } from "../components/integration-marks";
 import ApiKeys from "./ApiKeys";
 import Claude from "./Claude";
+import ClaudeDesktop from "./ClaudeDesktop";
 import Grok from "./Grok";
+import CursorIntegrationPage from "./integrations/CursorIntegrationPage";
+import GatewayClientsPage from "./integrations/GatewayClientsPage";
 import IntegrationsOverview from "./integrations/IntegrationsOverview";
+import AsideProfilesPage from "./integrations/AsideProfilesPage";
+import HermesProfilesPage from "./integrations/HermesProfilesPage";
+import LazyCodexRoleModels from "./integrations/LazyCodexRoleModels";
 import FileIntegrationPage, {
   type FileIntegrationClientId,
 } from "./integrations/FileIntegrationPage";
-
-type IntegrationTab =
-  | "overview"
-  | "keys"
-  | "codex"
-  | "claude"
-  | "grok"
-  | FileIntegrationClientId;
-
-interface TabDefinition {
-  id: IntegrationTab;
-  hash: string;
-  labelKey: TKey;
-}
-
-const TABS: readonly TabDefinition[] = [
-  { id: "overview", hash: "integrations", labelKey: "integrations.tab.overview" },
-  { id: "keys", hash: "integrations/keys", labelKey: "integrations.tab.keys" },
-  { id: "codex", hash: "integrations/codex", labelKey: "integrations.tab.codex" },
-  { id: "claude", hash: "integrations/claude", labelKey: "integrations.tab.claude" },
-  { id: "grok", hash: "integrations/grok", labelKey: "integrations.tab.grok" },
-  { id: "opencode", hash: "integrations/opencode", labelKey: "integrations.tab.opencode" },
-  { id: "pi", hash: "integrations/pi", labelKey: "integrations.tab.pi" },
-  { id: "omp", hash: "integrations/omp", labelKey: "integrations.tab.omp" },
-  { id: "hermes", hash: "integrations/hermes", labelKey: "integrations.tab.hermes" },
-  { id: "openclaw", hash: "integrations/openclaw", labelKey: "integrations.tab.openclaw" },
-  { id: "kimi", hash: "integrations/kimi", labelKey: "integrations.tab.kimi" },
-  { id: "gajae", hash: "integrations/gajae", labelKey: "integrations.tab.gajae" },
-] as const;
-
-const FILE_CLIENTS = new Set<FileIntegrationClientId>([
-  "opencode",
-  "pi",
-  "omp",
-  "hermes",
-  "openclaw",
-  "kimi",
-  "gajae",
-]);
+import { FILE_CLIENTS, TABS, type IntegrationTab } from "./integrations/integration-tabs";
 
 function readIntegrationTab(hash = window.location.hash): IntegrationTab {
-  const raw = normalizeHashPath(hash);
-  if (raw === "integrations/claude/desktop") return "claude";
+  // Read the destination, not a legacy spelling the route hook is about to replace.
+  const raw = canonicalHashPath(hash);
+  // Claude Desktop keeps #claude/desktop; the rest of #claude/* is the Claude tab, whose
+  // sub-tab is Claude's own business.
+  if (raw === "claude/desktop") return "claudeDesktop";
+  if (raw === "claude" || raw.startsWith("claude/")) return "claude";
   const match = TABS.find(tab => tab.hash === raw);
   return match?.id ?? "overview";
 }
@@ -63,7 +38,19 @@ function panelDomId(tab: IntegrationTab): string {
   return `integrations-panel-${tab}`;
 }
 
-export default function Integrations({ apiBase }: { apiBase: string }) {
+/*
+ * The strip carries 18 tabs on one row, which is precisely where a mark earns
+ * its place: the eye finds a logo faster than it reads the tenth label. Two
+ * tabs have no client behind them -- `overview` is the page itself and `keys`
+ * is a credential surface, not an integration -- so they stay text-only rather
+ * than borrowing a mark that would imply a client.
+ */
+function tabMark(tab: IntegrationTab): string | null {
+  if (tab === "overview" || tab === "keys") return null;
+  return INTEGRATION_MARKS[tab] ?? null;
+}
+
+export default function Integrations({ apiBase, machineApiBase = apiBase, connected = false }: { apiBase: string; machineApiBase?: string; connected?: boolean }) {
   const t = useT();
   const [tab, setTab] = useState<IntegrationTab>(readIntegrationTab);
   /*
@@ -75,7 +62,33 @@ export default function Integrations({ apiBase }: { apiBase: string }) {
     () => new Set([readIntegrationTab()]),
   );
   const tabRefs = useRef<Map<IntegrationTab, HTMLButtonElement> | null>(null);
+  const [machineClients, setMachineClients] = useState<string[]>([]);
+  const [machineSyncing, setMachineSyncing] = useState(false);
   if (tabRefs.current === null) tabRefs.current = new Map();
+
+  useEffect(() => {
+    if (!connected) return;
+    const controller = new AbortController();
+    void fetch(`${machineApiBase}/api/machine/clients`, { signal: controller.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then((value: { selectedClients?: unknown } | null) => {
+        if (!controller.signal.aborted && Array.isArray(value?.selectedClients)) {
+          setMachineClients(value.selectedClients.filter((item): item is string => typeof item === "string"));
+        }
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [connected, machineApiBase]);
+
+  const syncMachine = async () => {
+    setMachineSyncing(true);
+    try {
+      await fetch(`${machineApiBase}/api/machine/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+    } finally { setMachineSyncing(false); }
+  };
 
   /*
    * Every tab change goes through here, whether it came from a click or from
@@ -125,14 +138,21 @@ export default function Integrations({ apiBase }: { apiBase: string }) {
   return (
     <section className="integrations-page">
       <div className="page-head">
-        <h2>{t("nav.integrations")}</h2>
+        <h2>{t("nav.connect")}</h2>
       </div>
-      <p className="page-sub">{t("integrations.subtitle")}</p>
+      <p className="page-sub">{t("connectV2.subtitle")}</p>
+      {connected && (
+        <section className="notice" aria-label={t("connection.clients.title")}>
+          <strong>{t("connection.clients.title")}</strong>
+          <span>{machineClients.length > 0 ? machineClients.join(", ") : t("connection.clients.none")}</span>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={machineSyncing} onClick={() => void syncMachine()}>{t(machineSyncing ? "connection.clients.syncing" : "connection.clients.sync")}</button>
+        </section>
+      )}
 
-      <div className="page-tabs" role="tablist" aria-label={t("integrations.tabsLabel")}>
+      <div className="page-tabs connect-tabs" role="tablist" aria-label={t("integrations.tabsLabel")}>
         {TABS.map(definition => (
+          <Fragment key={definition.id}>
           <button
-            key={definition.id}
             ref={node => {
               if (node) tabRefs.current!.set(definition.id, node);
               else tabRefs.current!.delete(definition.id);
@@ -147,8 +167,14 @@ export default function Integrations({ apiBase }: { apiBase: string }) {
             onClick={() => selectTab(definition.id, true)}
             onKeyDown={handleTabKeyDown}
           >
+            {definition.id !== "overview" && definition.id !== "keys" && (
+              <ClientMark src={tabMark(definition.id)} label={t(definition.labelKey)} size={14} />
+            )}
             {t(definition.labelKey)}
           </button>
+          {/* The two page-level tabs come first; a hairline sets them apart from the apps. */}
+          {definition.id === "keys" && <span className="connect-tabs-divider" role="presentation" />}
+          </Fragment>
         ))}
       </div>
 
@@ -180,15 +206,26 @@ export default function Integrations({ apiBase }: { apiBase: string }) {
                 </button>
               </section>
             )}
-            {definition.id === "claude" && <Claude apiBase={apiBase} active={active} />}
             {definition.id === "grok" && <Grok apiBase={apiBase} active={active} />}
+            {definition.id === "claude" && <Claude apiBase={apiBase} active={active} embedded />}
+            {definition.id === "claudeDesktop" && (
+              // claude-page scopes Desktop's status-bar styles; embedded drops the page head.
+              <div className="claude-page claude-page--embedded">
+                <ClaudeDesktop key={apiBase} apiBase={apiBase} active={active} />
+              </div>
+            )}
+            {definition.id === "cursor" && <CursorIntegrationPage apiBase={apiBase} active={active} />}
+            {definition.id === "antigravity" && <GatewayClientsPage apiBase={apiBase} active={active} />}
             {FILE_CLIENTS.has(definition.id as FileIntegrationClientId) && (
-              <FileIntegrationPage
+              definition.id === "aside" ? <AsideProfilesPage apiBase={apiBase} active={active} />
+              : definition.id === "hermes" ? <HermesProfilesPage apiBase={apiBase} active={active} /> : <FileIntegrationPage
                 apiBase={apiBase}
                 client={definition.id as FileIntegrationClientId}
                 active={active}
               />
             )}
+            {/* Shown only when LazyCodex is detected, so a Pi-based omo install sees nothing new here. */}
+            {definition.id === "omo" && <LazyCodexRoleModels apiBase={apiBase} active={active} />}
           </div>
         );
       })}

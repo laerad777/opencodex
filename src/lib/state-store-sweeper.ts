@@ -3,6 +3,10 @@ export const STATE_SWEEP_INTERVAL_MS = 60_000;
 export interface GenerationContext {
   generation: number;
   providerNames: ReadonlySet<string>;
+  /** Providers disabled in the live configuration; stores keyed by provider may drop their rows. */
+  disabledProviderNames?: ReadonlySet<string>;
+  /** Live key-pool entry ids per provider, for stores that bind to one entry. */
+  providerKeyEntryIds?: ReadonlyMap<string, ReadonlySet<string>>;
   comboIds: ReadonlySet<string>;
   comboTargets: ReadonlySet<string>;
   codexAccountIds: ReadonlySet<string>;
@@ -35,7 +39,13 @@ export interface StateStoreSweeperOptions {
 }
 
 const registrations = new Map<string, StateStoreRegistration>();
-const afterTickRegistrations = new Map<string, StateSweepAfterTickRegistration>();
+interface AfterTickRegistrationNode {
+  registration: StateSweepAfterTickRegistration | null;
+  previous: AfterTickRegistrationNode | null;
+  next: AfterTickRegistrationNode | null;
+}
+
+const afterTickRegistrations = new Map<string, AfterTickRegistrationNode>();
 let configGeneration = 0;
 let attemptSequence = 0;
 let generationContextBuilder: (() => GenerationContext) | null = null;
@@ -56,12 +66,41 @@ export function registerStateStore(registration: StateStoreRegistration): () => 
 }
 
 export function registerStateSweepAfterTick(registration: StateSweepAfterTickRegistration): () => void {
-  afterTickRegistrations.set(registration.name, registration);
-  return () => {
-    if (afterTickRegistrations.get(registration.name) === registration) {
-      afterTickRegistrations.delete(registration.name);
-    }
+  const name = registration.name;
+  const node: AfterTickRegistrationNode = {
+    registration,
+    previous: afterTickRegistrations.get(name) ?? null,
+    next: null,
   };
+  if (node.previous) node.previous.next = node;
+  afterTickRegistrations.set(name, node);
+  return () => {
+    if (!node.registration) return;
+    // Unlink even a displaced owner immediately. Tombstones in the older-owner
+    // chain retain its callback (and captured config) until every newer owner exits.
+    const { previous, next } = node;
+    if (previous) previous.next = next;
+    if (next) next.previous = previous;
+    if (afterTickRegistrations.get(name) === node) {
+      if (previous) afterTickRegistrations.set(name, previous);
+      else afterTickRegistrations.delete(name);
+    }
+    // A caller can retain its idempotent detach function after invoking it.
+    // Do not let that handle retain either the callback or neighboring owners.
+    node.registration = null;
+    node.previous = null;
+    node.next = null;
+  };
+}
+
+/** Test-only resource oracle: includes every reachable node, not just active callbacks. */
+export function stateSweepAfterTickRegistrationCountForTests(): number {
+  let count = 0;
+  for (const top of afterTickRegistrations.values()) {
+    let node: AfterTickRegistrationNode | null = top;
+    while (node) { count += 1; node = node.previous; }
+  }
+  return count;
 }
 
 function runCallbacks(
@@ -106,7 +145,8 @@ export function sweepLiveness(): StateSweepResult {
 }
 
 function runAfterTickCallbacks(): void {
-  for (const registration of afterTickRegistrations.values()) {
+  for (const { registration } of afterTickRegistrations.values()) {
+    if (!registration) continue;
     try {
       registration.afterTick();
     } catch {
@@ -157,13 +197,17 @@ export function startStateStoreSweeper(
 ): { stop(): void } {
   stopStateStoreSweeper();
   const now = options.now ?? Date.now;
-  interval = setInterval(() => {
+  const ownedInterval = setInterval(() => {
     sweepExpired(now());
     sweepLiveness();
     runAfterTickCallbacks();
   }, options.intervalMs ?? STATE_SWEEP_INTERVAL_MS);
-  interval.unref?.();
-  return { stop: stopStateStoreSweeper };
+  interval = ownedInterval;
+  ownedInterval.unref?.();
+  return { stop() {
+    // An old server owner must not stop a newer owner's replacement timer.
+    if (interval === ownedInterval) stopStateStoreSweeper();
+  } };
 }
 
 export function stopStateStoreSweeper(): void {

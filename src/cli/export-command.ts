@@ -1,8 +1,10 @@
 /**
  * `ocx export --client <id>` — print a client config for the live proxy.
  *
- * Seven clients, four formats: opencode and Pi are JSON, OMP, Hermes and Gajae
- * are YAML, OpenClaw JSON5, Kimi TOML.
+ * The accepted clients span five formats. The accepted list is `EXPORT_CLIENT_IDS`, not
+ * this comment: OpenCode, Pi, Prime, Aside, ZCode, omo and Kilo are JSON; OMP,
+ * Hermes, gjc, DSH, MiniMax Code and Raycast are YAML; OpenClaw is JSON5; Kimi
+ * is TOML.
  *
  * Two consumers, one payload (devlog 260731_client_config_export/020):
  *
@@ -26,6 +28,7 @@
  */
 import { writeFileSync } from "node:fs";
 import { loadConfig } from "../config";
+import { ClientPathError } from "../clients/client-path";
 import {
   EXPORT_CLIENTS,
   EXPORT_CLIENT_IDS,
@@ -36,6 +39,7 @@ import {
   type ExportModel,
 } from "../clients/config-export";
 import { opencodeCatalogFromProxyRows, type OpencodeProxyModelRow } from "./opencode";
+import { integrationModelNames } from "./integration-input";
 import type { OcxConfig } from "../types";
 import {
   CliUsageError,
@@ -51,7 +55,7 @@ import {
 } from "./runtime-api";
 
 const USAGE = `Usage:
-  ocx export --client <${EXPORT_CLIENT_IDS.join("|")}> [--json] [--out <path>] [--force]`;
+  ocx export --client <${EXPORT_CLIENT_IDS.join("|")}> [--model-names <alias|routed>] [--json] [--out <path>] [--force]`;
 
 export interface ExportCommandDeps extends RuntimeApiDeps {
   /** Live config seam; tests inject a fixture instead of reading the user's config. */
@@ -59,37 +63,23 @@ export interface ExportCommandDeps extends RuntimeApiDeps {
 }
 
 /**
- * `/api/models` row plus the modality list Pi consumes. The launcher's row type predates
- * the Pi exporter and stops at the fields OpenCode needs.
- */
-type ExportProxyModelRow = OpencodeProxyModelRow & { inputModalities?: string[] };
-
-/** Same authoritativeness rule the serializers apply, for the degraded-count line. */
-function hasContextLimit(model: ExportModel): boolean {
-  return typeof model.contextWindow === "number"
-    && Number.isFinite(model.contextWindow)
-    && model.contextWindow > 0;
-}
-
-/**
  * Export rows from proxy `/api/models` rows.
  *
  * `opencodeCatalogFromProxyRows` owns the visibility rules (drop `disabled`, drop dupes,
  * drop native under Codex Direct) — the export core does none of that, so a row filtered
- * here is the only thing keeping a disabled model out of a client's picker. Modalities are
- * re-joined by `namespaced` because the launcher's catalog type does not carry them.
+ * here is the only thing keeping a disabled model out of a client's picker. It also carries
+ * the effort ladder and the effective custom-row projection, so every per-model field a
+ * client receives comes from the same filtered, deduped row as the model itself: a second
+ * lookup over the raw rows would let a hidden or disabled duplicate donate its ladder to
+ * the visible entry.
+ *
+ * The empty-vs-undefined ladder distinction survives the hop: a row declaring `[]` exports
+ * `[]` (explicit "no rungs"), a row declaring nothing exports nothing (unknown).
  */
 export function exportModelsFromProxyRows(
-  rows: readonly ExportProxyModelRow[],
+  rows: readonly OpencodeProxyModelRow[],
   config: OcxConfig,
 ): ExportModel[] {
-  const modalities = new Map<string, string[]>();
-  for (const row of rows) {
-    const namespaced = row.namespaced?.trim();
-    if (namespaced && Array.isArray(row.inputModalities) && row.inputModalities.length > 0) {
-      if (!modalities.has(namespaced)) modalities.set(namespaced, [...row.inputModalities]);
-    }
-  }
   return opencodeCatalogFromProxyRows(rows, config).map(entry => {
     const model: ExportModel = {
       namespaced: entry.namespaced,
@@ -97,10 +87,27 @@ export function exportModelsFromProxyRows(
       id: entry.id ?? entry.namespaced,
     };
     if (entry.native) model.native = true;
+    if (entry.fastRowAvailable !== undefined) model.fastRowAvailable = entry.fastRowAvailable;
     if (entry.displayName) model.displayName = entry.displayName;
     if (entry.contextWindow !== undefined) model.contextWindow = entry.contextWindow;
-    const input = modalities.get(entry.namespaced);
-    if (input) model.inputModalities = input;
+    // The catalog row's own output limit; dropping it here is what once made every CLI
+    // export fall back to the generated-metadata guess the management path never used.
+    if (entry.maxTokens !== undefined) model.maxTokens = entry.maxTokens;
+    if (entry.maxInputTokens !== undefined) model.maxInputTokens = entry.maxInputTokens;
+    if (entry.reasoningEfforts !== undefined) model.reasoningEfforts = [...entry.reasoningEfforts];
+    if (entry.supportsThinkingToggle !== undefined) model.supportsThinkingToggle = entry.supportsThinkingToggle;
+    if (entry.supportsReasoningEffort !== undefined) model.supportsReasoningEffort = entry.supportsReasoningEffort;
+    if (entry.defaultThinkingEnabled !== undefined) model.defaultThinkingEnabled = entry.defaultThinkingEnabled;
+    if (entry.defaultReasoningEffort) model.defaultReasoningEffort = entry.defaultReasoningEffort;
+    if (entry.inputModalities && entry.inputModalities.length > 0) {
+      model.inputModalities = [...entry.inputModalities];
+    }
+    // Explicit booleans survive, false included; nothing infers a negative from absence.
+    if (entry.supportsTools !== undefined) model.supportsTools = entry.supportsTools;
+    if (entry.supportsReasoning !== undefined) model.supportsReasoning = entry.supportsReasoning;
+    if (entry.supportsReasoningSummaries !== undefined) {
+      model.supportsReasoningSummaries = entry.supportsReasoningSummaries;
+    }
     return model;
   });
 }
@@ -158,42 +165,73 @@ export async function handleExportCommand(argv: string[], deps: ExportCommandDep
   return runCliAction(async () => {
     const args = [...argv];
     const client = parseClient(args);
+    const modelNames = integrationModelNames(args, client, "export", USAGE);
     const wantsJson = takeFlag(args, "--json");
     const force = takeFlag(args, "--force");
     const out = takeOption(args, "--out");
     rejectArgs(args, USAGE);
 
     const spec = EXPORT_CLIENTS[client];
-    const config = (deps.configImpl ?? loadConfig)();
     const root = await runtimeBaseUrl(deps);
-    const rows = await runtimeRequest<ExportProxyModelRow[]>("/api/models", {}, { ...deps, baseUrl: root });
-    if (!Array.isArray(rows)) {
-      throw new RuntimeApiError("Management API returned an unexpected /api/models payload.", 502, rows);
+    let built: { document: unknown; text: string };
+    if (modelNames !== undefined || client === "pi" || client === "t3code" || client === "raycast" || client === "droid" || client === "qoder" || client === "qoder-cn" || client === "workbuddy" || client === "workbuddy-ai") {
+      // The dial address alone cannot distinguish a wildcard authenticated bind
+      // from loopback. Let the live server resolve its admission/listener policy;
+      // saved config can differ from the process serving this request.
+      const passive = client === "hermes" || client === "commandcode";
+      const query = `client=${client}${passive ? "&preview=1" : ""}${modelNames === undefined ? "" : `&modelNames=${modelNames}`}`;
+      const exported = await runtimeRequest<{
+        client: string; format: string; config: unknown; text: string;
+      }>(`/api/client-config?${query}`, {}, { ...deps, baseUrl: root });
+      if (!exported || exported.client !== client || exported.format !== spec.format
+        || typeof exported.text !== "string" || exported.config === undefined) {
+        throw new RuntimeApiError(`Management API returned an unexpected ${client} export payload.`, 502, null);
+      }
+      built = { document: exported.config, text: exported.text };
+    } else {
+      const rows = await runtimeRequest<OpencodeProxyModelRow[]>("/api/models", {}, { ...deps, baseUrl: root });
+      if (!Array.isArray(rows)) {
+        throw new RuntimeApiError("Management API returned an unexpected /api/models payload.", 502, rows);
+      }
+      // Discovery can persist selection; preserve the existing exporters' flow.
+      const config = (deps.configImpl ?? loadConfig)();
+      const models = exportModelsFromProxyRows(rows, config);
+      built = buildClientConfigText(client, { baseUrl: proxyV1BaseUrl(root), models, config });
     }
-    const models = exportModelsFromProxyRows(rows, config);
-    // The text is the client's OWN format — YAML, TOML and JSON5 clients would
-    // otherwise receive a JSON rendering their parser reads differently.
-    const built = buildClientConfigText(client, { baseUrl: proxyV1BaseUrl(root), models, config });
     const clientConfig = built.document;
     const text = built.text;
+
+    // Resolve the human-facing destination BEFORE writing anything. A client whose
+    // config location cannot be determined (a relative override, or ZCode bootstrap
+    // settings naming an unknown data root) still exports the document: the export
+    // writes nothing into the client and the destination is advisory text.
+    let destination: string;
+    try {
+      destination = spec.destination(process.env);
+    } catch (error) {
+      if (!(error instanceof ClientPathError)) throw error;
+      destination = `unknown (${error.message})`;
+    }
 
     // Every serializer already ends with exactly one newline.
     if (out !== undefined) writeExport(out, text, force);
     // stderr, so `--json` stdout stays a standalone JSON document.
     if (out !== undefined && wantsJson) console.error(`Wrote ${out}`);
 
-    const degraded = models.filter(model => !hasContextLimit(model)).length;
+    const { modelCount, modelsWithoutLimits } = spec.summarize(clientConfig);
     // `--json` keeps emitting the DOCUMENT at the top level as JSON for scripts;
     // `--out` is the path that writes the selected client's native format.
     // Format metadata rides in the human lines below.
     printData(clientConfig, wantsJson, [
-      text.trimEnd(),
+      // `lines` entries print one console line each and are control-escaped, so
+      // the document goes in as individual lines rather than one multi-line blob.
+      ...text.trimEnd().split("\n"),
       "",
       ...(out !== undefined ? [`Wrote ${out}`] : []),
-      `Destination: ${spec.destination(process.env)}`,
-      "Merge this provider block into that file; do not replace it.",
+      `Destination: ${destination}`,
+      "Merge this generated configuration into that file; do not replace it.",
       `Before launching: ${spec.exportHint}`,
-      `${models.length} model${models.length === 1 ? "" : "s"}; ${degraded} omit context limits (the client applies its own defaults).`,
+      `${modelCount} model${modelCount === 1 ? "" : "s"}; ${modelsWithoutLimits} omit context limits (the client applies its own defaults).`,
     ]);
   });
 }

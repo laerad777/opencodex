@@ -10,25 +10,35 @@
  *    config keys, with byte-for-byte rollback when the feature command fails.
  *  - nothing in the catalog build path calls this module; no auto-flip exists.
  */
+import { CliUsageError, terminalSafeText, type RuntimeApiDeps } from "./runtime-api";
+import { parseV2Command, V2_USAGE, type V2ParsedCommand } from "./v2-input";
+import { handleV2RuntimeCommand } from "./v2-runtime";
+import { localV2State, v2LocalSyncResult, type V2LocalSync } from "./v2-local-output";
 import { execFileSync } from "node:child_process";
-import { dirname } from "node:path";
-import { activeCodexConfigPath, getAgentsEnabled, getAgentsMaxDepth, getLogicalMaxThreads, getSubagentDeveloperInstructions, hasAgentsMaxThreads, isMultiAgentV2Enabled, transitionMultiAgentV2 } from "../codex/features";
+import { getAgentsEnabled, getAgentsMaxDepth, getLogicalMaxThreads, getMultiAgentModeHintText, getSubagentDeveloperInstructions, hasAgentsMaxThreads, isMultiAgentV2Enabled, setMultiAgentModeHintText, transitionMultiAgentV2 } from "../codex/features";
 
-import { commandInvocation, type SpawnInvocation } from "../lib/win-exec";
-import { loadConfig, saveConfig } from "../config";
+import type { ResolveDeps, SpawnInvocation } from "../lib/win-exec";
+import { validatedCodexExecInvocation } from "../codex/exec-boundary";
+import { deleteConfigTopLevelKey, loadConfig, saveConfig } from "../config";
 import { resolveAndPersistCodexRuntime, type ResolveCodexRuntimeDeps } from "../codex/runtime";
+import { withCodexCliSelectionParentWriteAsync } from "../codex/cli-update-selection-gate";
 
 export interface V2CliDeps {
-  execFile?: (file: string, args: string[], options?: SpawnInvocation["options"]) => void;
+  execFile?: (file: string, args: string[], options?: SpawnInvocation["options"] & { env?: NodeJS.ProcessEnv }) => void;
   isEnabled?: typeof isMultiAgentV2Enabled;
   hasMaxThreads?: typeof hasAgentsMaxThreads;
   sync?: (port?: number) => Promise<unknown>;
+  runtimeApi?: RuntimeApiDeps;
+  /** Internal seam: bypass executable discovery only when an exec implementation is injected. */
+  featuresInvocation?: (action: "enable" | "disable") => SpawnInvocation;
   log?: Pick<Console, "log" | "error">;
 }
 
 export type CodexFeaturesInvocationDeps =
-  & Parameters<typeof commandInvocation>[3]
-  & Pick<ResolveCodexRuntimeDeps, "existsSync" | "execFileSync" | "configDir" | "readFileSync">;
+  & ResolveDeps
+  & Pick<ResolveCodexRuntimeDeps, "existsSync" | "execFileSync" | "configDir" | "readFileSync"
+    | "readBundleIdentifier" | "macBundleTrustReason" | "executable" | "realpath">
+  & { requireAvailable?: boolean };
 
 /**
  * Shared invocation for `codex features enable|disable <feature>` — the single
@@ -44,15 +54,35 @@ export function codexFeaturesInvocation(
   platform: NodeJS.Platform = process.platform,
   deps: CodexFeaturesInvocationDeps = {},
 ): SpawnInvocation {
-  const command = resolveAndPersistCodexRuntime({
+  const resolved = resolveAndPersistCodexRuntime({
     env: deps.env ?? process.env,
     platform,
     existsSync: deps.existsSync,
     execFileSync: deps.execFileSync,
     configDir: deps.configDir,
     readFileSync: deps.readFileSync,
-  }).runtime.command || "codex";
-  return commandInvocation(command, ["features", action, feature], platform, deps);
+    readBundleIdentifier: deps.readBundleIdentifier,
+    macBundleTrustReason: deps.macBundleTrustReason,
+    executable: deps.executable,
+    realpath: deps.realpath,
+  });
+  if (deps.requireAvailable && resolved.runtime.source === "fallback" && resolved.runtime.version === null) {
+    throw Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" });
+  }
+  const command = resolved.runtime.command || "codex";
+  return validatedCodexExecInvocation(command, ["features", action, feature], {
+    env: deps.env,
+    platform,
+    exists: deps.exists,
+    executable: deps.executable,
+    realpath: deps.realpath,
+    macBundleTrustReason: deps.macBundleTrustReason,
+  });
+}
+
+export async function codexFeaturesInvocationAsync(action: "enable" | "disable", feature = "multi_agent_v2",
+  platform: NodeJS.Platform = process.platform, deps: CodexFeaturesInvocationDeps = {}): Promise<SpawnInvocation> {
+  return withCodexCliSelectionParentWriteAsync(() => codexFeaturesInvocation(action, feature, platform, deps), { configDir: deps.configDir });
 }
 
 /**
@@ -63,138 +93,243 @@ export function codexFeaturesInvocation(
  */
 export function runCodexFeaturesCommand(
   action: "enable" | "disable",
-  feature: string = "multi_agent_v2",
+  feature: string,
+  env: NodeJS.ProcessEnv,
+  validateBeforeSpawn: () => void,
+  preparedInvocation?: SpawnInvocation,
 ): void {
-  const inv = codexFeaturesInvocation(action, feature);
+  const inv = preparedInvocation ?? codexFeaturesInvocation(action, feature, process.platform, { env });
+  validateBeforeSpawn();
   execFileSync(inv.file, inv.args,
     {
       stdio: ["ignore", "pipe", "pipe"], timeout: 15_000, windowsHide: true, encoding: "utf8",
-      // The reader resolves $CODEX_HOME at call time (including the WSL Windows-home
-      // detection); force the same home on the child so it never toggles a different
-      // config than the one the postcondition re-reads.
-      env: { ...process.env, CODEX_HOME: dirname(activeCodexConfigPath()) },
       ...inv.options,
+      env,
     });
 }
 
-function runCodexFeatures(action: "enable" | "disable", deps: V2CliDeps): void {
+function runCodexFeatures(action: "enable" | "disable", deps: V2CliDeps, env: NodeJS.ProcessEnv, validateBeforeSpawn: () => void): void {
   if (deps.execFile) {
-    const inv = codexFeaturesInvocation(action);
-    deps.execFile(inv.file, inv.args, inv.options);
+    const inv = deps.featuresInvocation ? deps.featuresInvocation(action)
+      : codexFeaturesInvocation(action, "multi_agent_v2", process.platform, { env });
+    validateBeforeSpawn();
+    deps.execFile(inv.file, inv.args, { ...inv.options, env });
     return;
   }
-  runCodexFeaturesCommand(action);
+  runCodexFeaturesCommand(action, "multi_agent_v2", env, validateBeforeSpawn);
 }
 
 export function v2StatusLine(enabled: boolean): string {
   return enabled
-    ? "multi_agent_v2: ON — v2 multi-agent surface active"
-    : "multi_agent_v2: OFF — v1 multi-agent surface (default install)";
+    ? "multi_agent_v2: ON — global V2 override active"
+    : "multi_agent_v2: OFF — model catalog pins and defaults decide the surface";
 }
 
-export function multiAgentModeLine(mode: string): string {
+export function multiAgentModeLine(mode: string, keepNativeChatGptOnV1 = false): string {
   switch (mode) {
     case "v1": return "multi_agent_mode: v1 — ALL models forced to v1 surface (upstream pins overridden)";
-    case "v2": return "multi_agent_mode: v2 — ALL models forced to v2 surface (upstream pins overridden)";
+    case "v2-plaintext": return "multi_agent_mode: v2-plaintext — new sessions select V2; subsequent eligible canonical ChatGPT requests, including existing V2 sessions, use experimental plaintext over HTTPS; global override stays OFF";
+    case "v2": return keepNativeChatGptOnV1
+      ? "multi_agent_mode: v2 hybrid — ChatGPT-native models use v1; routed models use v2"
+      : "multi_agent_mode: v2 — ALL models forced to v2 surface (upstream pins overridden)";
     default: return "multi_agent_mode: default — upstream model pins respected (sol/terra=v2, luna=v1, rest=codex flag)";
   }
 }
 
-export async function cmdV2(args: string[], deps: V2CliDeps = {}, findPort?: () => Promise<number | undefined>): Promise<number> {
+function requiresGlobalV2Disabled(multiAgentMode: string | undefined, keepNativeChatGptOnV1: boolean): boolean {
+  return multiAgentMode === "v2-plaintext" || (multiAgentMode === "v2" && keepNativeChatGptOnV1);
+}
+
+function printLocalStatus(deps: V2CliDeps): number {
   const log = deps.log ?? console;
   const isEnabled = deps.isEnabled ?? isMultiAgentV2Enabled;
   const hasMaxThreads = deps.hasMaxThreads ?? hasAgentsMaxThreads;
-  const verb = (args[0] ?? "status").trim().toLowerCase();
-
-  if (verb === "status") {
     log.log(v2StatusLine(isEnabled()));
     const cfg = loadConfig();
-    log.log(multiAgentModeLine(cfg.multiAgentMode ?? "default"));
+    const mode = cfg.multiAgentMode ?? "default";
+    const keepNativeV1 = cfg.keepNativeChatGptOnV1 === true;
+    log.log(multiAgentModeLine(mode, keepNativeV1));
+    log.log(mode === "v2-plaintext"
+      ? "keep_native_chatgpt_on_v1: inactive in v2-plaintext mode; stored preference is preserved"
+      : cfg.keepNativeChatGptOnV1 === true
+      ? requiresGlobalV2Disabled(mode, keepNativeV1) && isEnabled()
+        ? "keep_native_chatgpt_on_v1: CONFLICT — global multi_agent_v2 overrides the native v1 catalog pin; run 'ocx v2 keep-native-v1 on' to reconcile"
+        : "keep_native_chatgpt_on_v1: ON — global V2 override is off; ChatGPT-native rows use v1 and routed rows use v2 when mode is v2"
+      : "keep_native_chatgpt_on_v1: OFF");
     const threads = getLogicalMaxThreads();
     log.log(`max_threads: ${threads ?? "(unset — codex default)"}`);
-    const v2Active = isEnabled();
+    const v2Active = isEnabled() || mode === "v2-plaintext";
     const agentsEnabled = getAgentsEnabled();
     log.log(`agents.enabled: ${agentsEnabled === null ? "(unset — upstream default true)" : agentsEnabled}`);
     const maxDepth = getAgentsMaxDepth();
     // max_depth is V1-only upstream; say so whenever V2 is active so the number
     // cannot be misread as an effective V2 limit.
-    log.log(`agents.max_depth: ${maxDepth ?? "(unset — upstream default 1)"}${v2Active ? " (V1-only — ignored while multi_agent_v2 is enabled)" : ""}`);
+    log.log(`agents.max_depth: ${maxDepth ?? "(unset — upstream default 1)"}${v2Active ? " (V1-only — ignored by V2 sessions)" : ""}`);
     const instructions = getSubagentDeveloperInstructions();
     log.log(`subagent_developer_instructions: ${instructions === null ? "(unset — children inherit)" : instructions === "" ? '"" (clears inherited instructions)' : JSON.stringify(instructions)}`);
+    const modeHint = getMultiAgentModeHintText();
+    log.log(`multi_agent_mode_hint_text: ${modeHint === null ? "(unset — effort-derived policy: ultra=proactive, else explicit)" : JSON.stringify(modeHint)}`);
     if (isEnabled() && hasMaxThreads()) {
-      log.log("WARNING: [agents] max_threads is set — codex refuses to start while multi_agent_v2 is enabled. Remove it from config.toml (concurrency lives in features.multi_agent_v2.max_concurrent_threads_per_session).");
+      log.log("WARNING: [agents] max_concurrent_threads_per_session / max_threads is set — codex refuses to start while multi_agent_v2 is enabled. Remove the agents limit from config.toml (concurrency lives in features.multi_agent_v2.max_concurrent_threads_per_session).");
     }
     return 0;
-  }
-  if (verb === "threads") {
-    const value = Number((args[1] ?? "").trim());
-    if (!Number.isInteger(value) || value < 1) {
-      log.error("v2 threads: pass an integer >= 1 (features.multi_agent_v2.max_concurrent_threads_per_session)");
-      return 1;
-    }
-    const enabled = isEnabled();
-    const result = transitionMultiAgentV2(enabled, next => runCodexFeatures(next ? "enable" : "disable", deps), { threadLimit: value });
-    if (!result.ok) { log.error(`v2 threads: ${result.error}`); return 1; }
-    log.log(result.changed
-      ? `max_threads = ${value} (${enabled ? "v2" : "v1"}) — applies to new sessions.`
-      : `max_threads already ${value} — nothing to do.`);
-    return 0;
-  }
-  if (verb === "mode") {
-    const modeArg = (args[1] ?? "").trim().toLowerCase();
-    if (modeArg !== "v1" && modeArg !== "default" && modeArg !== "v2") {
-      log.error("v2 mode: expected v1|default|v2");
-      return 1;
-    }
-    const cfg = loadConfig();
-    if (modeArg !== "default") {
-      const target = modeArg === "v2";
-      const transition = transitionMultiAgentV2(target, enabled => runCodexFeatures(enabled ? "enable" : "disable", deps));
-      if (!transition.ok) {
-        log.error(`multi-agent mode transition failed: ${transition.error}`);
-        return 1;
-      }
-    }
-    if (modeArg === "default") delete cfg.multiAgentMode;
-    else cfg.multiAgentMode = modeArg as "v1" | "v2";
-    saveConfig(cfg);
-    try {
-      const sync = deps.sync ?? (await import("../codex/sync")).syncModelsToCodex;
-      await sync(findPort ? await findPort() : undefined);
-    } catch (err) {
-      log.error(`catalog resync failed: ${err instanceof Error ? err.message : String(err)} — run 'ocx sync' manually.`);
-      return 1;
-    }
-    log.log(multiAgentModeLine(modeArg));
-    log.log("Applies to NEW sessions; running sessions keep their pinned multi-agent version.");
-    return 0;
-  }
-  if (verb !== "on" && verb !== "off") {
-    log.error(`v2: unknown verb '${verb}' (expected status|on|off|mode <v1|default|v2>|threads <n>)`);
-    return 1;
-  }
+}
 
-  const want = verb === "on";
-  const transition = transitionMultiAgentV2(want, enabled => runCodexFeatures(enabled ? "enable" : "disable", deps));
-  if (!transition.ok) {
-    log.error(`codex features ${want ? "enable" : "disable"} multi_agent_v2 failed: ${transition.error}`);
-    return 1;
+/** Parse before selecting either the native writer or the runtime management target. */
+export async function cmdV2(args: string[], deps: V2CliDeps = {}, findPort?: () => Promise<number | undefined>): Promise<number> {
+  const log = deps.log ?? console;
+  let parsed: V2ParsedCommand;
+  try { parsed = parseV2Command(args); }
+  catch (error) {
+    log.error(error instanceof CliUsageError ? error.message : "v2: invalid command");
+    for (const line of V2_USAGE.split("\n")) log.error(line);
+    const boundary = args.indexOf("--");
+    return (boundary < 0 ? args : args.slice(0, boundary)).includes("--live") ? 2 : 1;
   }
-  if (!transition.changed) {
-    log.log(`multi_agent_v2 already ${want ? "ON" : "OFF"} — nothing to do.`);
-    return 0;
-  }
-
-  // Resync catalog so multi-agent surface metadata stays fresh in both the
-  // on-disk catalog and models_cache.json after the toggle flip.
+  if (parsed.live) return handleV2RuntimeCommand(parsed, deps.runtimeApi);
+  let changed: boolean | null = false;
+  let sync: V2LocalSync = { status: "not-attempted", ok: false };
+  const emit = (ok: boolean, lines: string[]): number => {
+    // A read-back failure cannot claim rollback or overwrite already observed mutation evidence.
+    let state: ReturnType<typeof localV2State> | null = null;
+    try { state = localV2State(deps.isEnabled, deps.hasMaxThreads); }
+    catch { ok = false; lines = ["Local V2 outcome is unverified. Read ocx v2 status before retrying; no rollback is implied."]; }
+    if (parsed.json) log.log(JSON.stringify({ ok, target: "local", action: parsed.verb, changed, state, sync }));
+    else for (const line of lines) (ok ? log.log : log.error).call(log, terminalSafeText(line));
+    return ok ? 0 : 1;
+  };
   try {
-    const sync = deps.sync ?? (await import("../codex/sync")).syncModelsToCodex;
-    await sync(findPort ? await findPort() : undefined);
-  } catch (err) {
-    log.error(`catalog resync failed (flag IS flipped): ${err instanceof Error ? err.message : String(err)} — run 'ocx sync' manually.`);
-    return 1;
+    if (parsed.verb === "status") {
+      if (!parsed.json) return printLocalStatus(deps);
+      return emit(true, []);
+    }
+    if (parsed.verb === "mode-hint") {
+      const result = parsed.value === null ? setMultiAgentModeHintText(null)
+        : await withCodexCliSelectionParentWriteAsync(() => setMultiAgentModeHintText(parsed.value));
+      if (!result.ok) return emit(false, ["Unable to write the native mode hint. Check Codex support and ownership, then read ocx v2 status."]);
+      changed = result.changed;
+      return emit(true, [result.changed ? "multi_agent_mode_hint_text saved — applies to new sessions." : "multi_agent_mode_hint_text already set — nothing to do."]);
+    }
+    if (parsed.verb === "threads") {
+      // Admission can wait on recovery ACL checks; the feature state is read once admitted, in
+      // the same synchronous turn as the transition, so a change made meanwhile is not undone.
+      let enabled = false;
+      const result = await withCodexCliSelectionParentWriteAsync(() => {
+        enabled = (deps.isEnabled ?? isMultiAgentV2Enabled)();
+        return transitionMultiAgentV2(enabled, (next, env, validate) => runCodexFeatures(next ? "enable" : "disable", deps, env, validate), { threadLimit: parsed.value });
+      });
+      if (!result.ok) return emit(false, ["Unable to update the native thread limit. Read ocx v2 status before retrying."]);
+      changed = result.changed;
+      return emit(true, [changed ? `max_threads = ${parsed.value} (${enabled ? "v2" : "v1"}) — applies to new sessions.` : `max_threads already ${parsed.value} — nothing to do.`]);
+    }
+    // Every awaited admission below re-reads, decides and saves the config inside its
+    // synchronous callback, so a setting changed while admission waited is neither
+    // overruled by a stale decision nor overwritten by a stale save.
+    let config = loadConfig();
+    let successLines: string[];
+    let unchangedKeep: boolean | undefined;
+    if (parsed.verb === "mode") {
+      const needsPlaintextAcknowledgment = () => parsed.value === "v2-plaintext"
+        && config.multiAgentMode !== "v2-plaintext" && !parsed.plaintextAcknowledged;
+      const refuseUnacknowledgedPlaintext = () => emit(false, ["Entering v2-plaintext requires --acknowledge-plaintext-agent-messages. Enabled compilation also affects subsequent eligible canonical ChatGPT requests from existing V2 sessions. Task text can remain in Codex history, provider requests and local response/debug state; TLS and authentication stay enabled. Existing ciphertext is not decrypted, and disabling does not delete retained copies."]);
+      if (needsPlaintextAcknowledgment()) return refuseUnacknowledgedPlaintext();
+      const persistMode = (): boolean => {
+        const before = config.multiAgentMode ?? "default";
+        if (parsed.value === "default") deleteConfigTopLevelKey(config, "multiAgentMode");
+        else config.multiAgentMode = parsed.value;
+        saveConfig(config);
+        return before !== parsed.value;
+      };
+      if (parsed.value !== "default") {
+        let modeChanged = false;
+        let acknowledgmentRequired = false;
+        const transition = await withCodexCliSelectionParentWriteAsync(() => {
+          config = loadConfig();
+          if (needsPlaintextAcknowledgment()) {
+            acknowledgmentRequired = true;
+            return { ok: true as const, changed: false };
+          }
+          const target = parsed.value === "v2" && config.keepNativeChatGptOnV1 !== true;
+          const result = transitionMultiAgentV2(target, (next, env, validate) => runCodexFeatures(next ? "enable" : "disable", deps, env, validate));
+          if (result.ok) modeChanged = persistMode();
+          return result;
+        });
+        if (acknowledgmentRequired) return refuseUnacknowledgedPlaintext();
+        if (!transition.ok) { changed = false; return emit(false, ["Native mode transition failed. Read ocx v2 status before retrying."]); }
+        changed = modeChanged || transition.changed;
+      } else {
+        changed = persistMode();
+      }
+      successLines = [multiAgentModeLine(parsed.value, config.keepNativeChatGptOnV1 === true),
+        "Catalog pins apply to NEW sessions; running sessions keep their pinned multi-agent version. Plaintext compilation follows the current setting for subsequent eligible canonical ChatGPT requests, including existing V2 sessions. Existing ciphertext is not decrypted, stored history is not rewritten, and disabling does not delete retained copies."];
+    } else if (parsed.verb === "keep-native-v1") {
+      const persistKeep = (): void => {
+        unchangedKeep = (config.keepNativeChatGptOnV1 === true) === parsed.value;
+        if (parsed.value) config.keepNativeChatGptOnV1 = true;
+        else deleteConfigTopLevelKey(config, "keepNativeChatGptOnV1");
+        saveConfig(config);
+      };
+      if (parsed.value && requiresGlobalV2Disabled(config.multiAgentMode, true)) {
+        const transition = await withCodexCliSelectionParentWriteAsync(() => {
+          config = loadConfig();
+          // Revalidated once admitted: mode may have left v2 while admission waited.
+          const result = requiresGlobalV2Disabled(config.multiAgentMode, true)
+            ? transitionMultiAgentV2(false, (next, env, validate) => runCodexFeatures(next ? "enable" : "disable", deps, env, validate))
+            : { ok: true as const, changed: false };
+          if (result.ok) persistKeep();
+          return result;
+        });
+        if (!transition.ok) { changed = false; return emit(false, ["Native hybrid-mode transition failed. Read ocx v2 status before retrying."]); }
+        changed = !unchangedKeep || transition.changed;
+      } else {
+        persistKeep();
+        changed = !unchangedKeep;
+      }
+      successLines = [parsed.value
+        ? "keep_native_chatgpt_on_v1: ON — ChatGPT-native rows stay v1 when mode is v2 (new sessions)."
+        : "keep_native_chatgpt_on_v1: OFF — ChatGPT-native rows follow v1/base/v2 (new sessions)."];
+    } else {
+      const want = parsed.verb === "on";
+      if (want && requiresGlobalV2Disabled(config.multiAgentMode, config.keepNativeChatGptOnV1 === true)) {
+        if (config.multiAgentMode === "v2-plaintext") return emit(false, ["v2 on: incompatible with v2-plaintext. Its catalog selects V2 for new sessions while the global override stays OFF. Select another mode explicitly first."]);
+        return emit(false, ["v2 on: incompatible with keep-native-v1 while mode is v2 — Codex's global multi_agent_v2 overrides the native v1 catalog pin. Run 'ocx v2 keep-native-v1 off' first."]);
+      }
+      let incompatible = false;
+      const transition = await withCodexCliSelectionParentWriteAsync(() => {
+        // Revalidated once admitted: keep-native-v1 or mode v2 may have been set meanwhile.
+        config = loadConfig();
+        if (want && requiresGlobalV2Disabled(config.multiAgentMode, config.keepNativeChatGptOnV1 === true)) {
+          incompatible = true;
+          return { ok: true as const, changed: false };
+        }
+        return transitionMultiAgentV2(want, (next, env, validate) => runCodexFeatures(next ? "enable" : "disable", deps, env, validate));
+      });
+      if (incompatible) {
+        if (config.multiAgentMode === "v2-plaintext") return emit(false, ["v2 on: incompatible with v2-plaintext. Its catalog selects V2 for new sessions while the global override stays OFF. Select another mode explicitly first."]);
+        return emit(false, ["v2 on: incompatible with keep-native-v1 while mode is v2 — Codex's global multi_agent_v2 overrides the native v1 catalog pin. Run 'ocx v2 keep-native-v1 off' first."]);
+      }
+      if (!transition.ok) return emit(false, ["Native feature transition failed. Read ocx v2 status before retrying."]);
+      changed = transition.changed;
+      if (!changed) return emit(true, [`multi_agent_v2 already ${want ? "ON" : "OFF"} — nothing to do.`]);
+      successLines = [v2StatusLine(want),
+        "Applies to NEW sessions; running sessions keep their pinned multi-agent version. Restart the Codex app (or wait out its picker cache) to see the ladder change."];
+    }
+    // Preserve the legacy graph: mode/keep and changed toggles sync even with no port.
+    try {
+      const port = findPort ? await findPort() : undefined;
+      const result = deps.sync ? await deps.sync(port)
+        : await (await import("../codex/sync")).syncModelsToCodex(port, undefined, parsed.json ? null : log);
+      sync = v2LocalSyncResult(result);
+    } catch { sync = { status: "failed", ok: false }; }
+    if (sync.ok && parsed.verb === "keep-native-v1" && unchangedKeep) {
+      const outcome = sync.status !== "skipped" && "catalog" in sync && sync.catalog?.converged
+        ? "catalog re-synced." : "catalog sync skipped by policy.";
+      successLines = [`keep_native_chatgpt_on_v1 already ${parsed.value ? "ON" : "OFF"} — ${outcome}`];
+    }
+    return emit(sync.ok, sync.ok ? successLines
+      : ["catalog resync failed or is unverified; local V2 settings landed. Read ocx v2 status, then run ocx sync."]);
+  } catch {
+    changed = null;
+    return emit(false, ["Local V2 operation failed; native or saved settings may have changed. Read ocx v2 status before retrying; no rollback is implied."]);
   }
-  log.log(v2StatusLine(want));
-  log.log("Applies to NEW sessions; running sessions keep their pinned multi-agent version. Restart the Codex app (or wait out its picker cache) to see the ladder change.");
-  return 0;
 }

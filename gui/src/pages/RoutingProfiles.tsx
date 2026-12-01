@@ -13,10 +13,14 @@ import {
   type RoutingProfileDto,
   type UnknownCostCapMode,
   type UnknownEvidenceMode,
+  type CompatibilitySuiteDraft,
+  normalizeCompatibilityDto,
 } from "../routing-profile-editor-data";
 import { readJsonIfOk } from "../fetch-json";
-import { Notice } from "../ui";
-import { useT } from "../i18n/shared";
+import { Notice, Select } from "../ui";
+import { confirmAction } from "../action-dialogs";
+import { useI18n, useT } from "../i18n/shared";
+import { ROUTING_COMPATIBILITY_FIELD_LABELS } from "../i18n/routing-compatibility-labels";
 
 type DryRunCandidate = {
   provider: string;
@@ -73,6 +77,48 @@ const UNKNOWN_EVIDENCE_KEYS = ["capability", "health", "quota", "cost"] as const
 const UNKNOWN_EVIDENCE_OPTIONS: UnknownEvidenceMode[] = ["allow", "penalize", "exclude"];
 const UNKNOWN_COST_CAP_OPTIONS: UnknownCostCapMode[] = ["allow", "exclude"];
 
+type LabCatalogScenario = CompatibilitySuiteDraft;
+type LabCatalogSuiteOption = CompatibilitySuiteDraft & { key: string };
+
+function catalogSuiteKey(suite: CompatibilitySuiteDraft): string {
+  return `${suite.evidenceLayer}:${suite.suiteId}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function uniqueCatalogSuites(scenarios: unknown[]): LabCatalogSuiteOption[] {
+  const seen = new Set<string>();
+  const suites: LabCatalogSuiteOption[] = [];
+  for (const scenario of scenarios) {
+    if (!isPlainObject(scenario)) continue;
+    const suiteId = typeof scenario.suiteId === "string" ? scenario.suiteId.trim() : "";
+    const evidenceLayer = scenario.evidenceLayer;
+    if (!suiteId || (evidenceLayer !== "protocol_conformance" && evidenceLayer !== "live_route_compatibility")) {
+      continue;
+    }
+    const suite: LabCatalogScenario = { suiteId, evidenceLayer };
+    const key = catalogSuiteKey(suite);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    suites.push({ ...suite, key });
+  }
+  return suites.sort((a, b) => {
+    const layerCmp = a.evidenceLayer.localeCompare(b.evidenceLayer);
+    if (layerCmp !== 0) return layerCmp;
+    return a.suiteId.localeCompare(b.suiteId);
+  });
+}
+
+function suiteSelected(
+  requiredSuites: CompatibilitySuiteDraft[],
+  suite: CompatibilitySuiteDraft,
+): boolean {
+  return requiredSuites.some(row =>
+    row.suiteId === suite.suiteId && row.evidenceLayer === suite.evidenceLayer);
+}
+
 function fmtMs(value: number | undefined, unavailable: string): string {
   return value === undefined ? unavailable : `${Math.round(value)}ms`;
 }
@@ -123,15 +169,12 @@ function fmtExclusion(code: string, t: ReturnType<typeof useT>): string {
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function parseProfiles(raw: unknown): RoutingProfileDto[] {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid-profiles-response");
   const profiles = (raw as { profiles?: unknown }).profiles;
-  if (!Array.isArray(profiles)) return [];
-  return profiles.filter((profile): profile is RoutingProfileDto => {
+  if (!Array.isArray(profiles)) throw new Error("invalid-profiles-response");
+  const valid = profiles.filter((profile): profile is RoutingProfileDto => {
     if (!isPlainObject(profile)) return false;
     // Validate the complete DTO shape: routingProfileDraftFromDto dereferences
     // these nested objects, so a management response that omits any of them
@@ -144,7 +187,20 @@ function parseProfiles(raw: unknown): RoutingProfileDto[] {
       && isPlainObject(profile.optimize)
       && isPlainObject(profile.limits)
       && isPlainObject(profile.unknownEvidence);
-  }).map(profile => ({ ...profile, alias: profile.alias ?? null }));
+  });
+  if (profiles.length > 0 && valid.length === 0) throw new Error("invalid-profiles-response");
+  return valid.map(profile => {
+    const compatibility = normalizeCompatibilityDto(
+      "compatibility" in profile ? profile.compatibility : undefined,
+    );
+    const rest = { ...profile };
+    delete rest.compatibility;
+    return {
+      ...rest,
+      alias: profile.alias ?? null,
+      ...(compatibility ? { compatibility } : {}),
+    };
+  });
 }
 
 function parseModels(raw: unknown): ModelOption[] {
@@ -200,9 +256,11 @@ export default function RoutingProfiles({
   /** Reports the profile count up to the tab strip. */
   onCountChange?: (count: number) => void;
 }) {
-  const t = useT();
+  const { locale, t } = useI18n();
+  const compatibilityFieldLabels = ROUTING_COMPATIBILITY_FIELD_LABELS[locale];
   const unavailable = t("routing.unavailable");
   const [profiles, setProfiles] = useState<RoutingProfileDto[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [analytics, setAnalytics] = useState<Analytics | null>(null);
   const [providerNames, setProviderNames] = useState<string[]>([]);
   const [providerDefaults, setProviderDefaults] = useState<Record<string, string>>({});
@@ -219,6 +277,8 @@ export default function RoutingProfiles({
   const [dryRunResult, setDryRunResult] = useState<DryRunResult | null>(null);
   const [dryRunError, setDryRunError] = useState("");
   const [running, setRunning] = useState(false);
+  const [catalogSuites, setCatalogSuites] = useState<LabCatalogSuiteOption[]>([]);
+  const [catalogError, setCatalogError] = useState(false);
   const selectedRef = useRef<RoutingProfileDto | null>(null);
   const loadGenerationRef = useRef(0);
   /** Owned by `load` so every entry point — mount, Retry, save, delete — is cancellable. */
@@ -288,20 +348,25 @@ export default function RoutingProfiles({
     loadAbortRef.current = controller;
     const { signal } = controller;
     const generation = ++loadGenerationRef.current;
+    setLoaded(false);
     setLoadError("");
     try {
-      const [profilesRes, analyticsRes, configRes, modelsRes] = await Promise.all([
+      const [profilesRes, analyticsRes, configRes, modelsRes, catalogRes] = await Promise.all([
         fetch(`${apiBase}/api/routing-profiles`, { signal }),
         fetch(`${apiBase}/api/routing-analytics`, { signal }),
         fetch(`${apiBase}/api/config`, { signal }),
         fetch(`${apiBase}/api/models`, { signal }),
+        fetch(`${apiBase}/api/lab/catalog`, { signal }),
       ]);
       if (!profilesRes.ok) throw new Error(`load-${profilesRes.status}`);
-      const [profilesJson, analyticsJson, configJson, modelsJson] = await Promise.all([
+      const [profilesJson, analyticsJson, configJson, modelsJson, catalogJson] = await Promise.all([
         profilesRes.json() as Promise<unknown>,
         analyticsRes.ok ? analyticsRes.json() as Promise<Analytics> : Promise.resolve(null),
         configRes.ok ? configRes.json() as Promise<ConfigDto> : Promise.resolve({} as ConfigDto),
         modelsRes.ok ? modelsRes.json() as Promise<unknown> : Promise.resolve([]),
+        catalogRes.ok
+          ? (catalogRes.json() as Promise<{ scenarios?: unknown[] }>).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (generation !== loadGenerationRef.current) return;
 
@@ -321,12 +386,20 @@ export default function RoutingProfiles({
 
       selectedRef.current = refreshed;
       setProfiles(nextProfiles);
+      setLoaded(true);
       setSelected(refreshed);
       setDraft(refreshed ? routingProfileDraftFromDto(refreshed) : null);
       setAnalytics(analyticsJson);
       setProviderNames(nextProviderNames);
       setProviderDefaults(nextDefaults);
       setModels(parseModels(modelsJson));
+      if (catalogJson && Array.isArray(catalogJson.scenarios)) {
+        setCatalogSuites(uniqueCatalogSuites(catalogJson.scenarios));
+        setCatalogError(false);
+      } else {
+        setCatalogSuites([]);
+        setCatalogError(true);
+      }
       if (!current || !refreshed || current.id !== refreshed.id || current.revision !== refreshed.revision) {
         clearDryRun();
       }
@@ -419,7 +492,7 @@ export default function RoutingProfiles({
 
   const removeProfile = async () => {
     if (!selected || saving) return;
-    if (!window.confirm(t("routing.removeConfirm", { id: selected.id }))) return;
+    if (!(await confirmAction({ message: t("routing.removeConfirm", { id: selected.id }), confirmLabel: t("common.remove"), tone: "danger" }))) return;
     setSaving(true);
     setStatus(null);
     try {
@@ -534,6 +607,7 @@ export default function RoutingProfiles({
   const selectedModelOptions = draft?.candidates.map(
     candidate => modelOptionsForProvider(models, candidate.provider),
   ) ?? [];
+  const unknownEvidenceOptions = UNKNOWN_EVIDENCE_OPTIONS.map(mode => ({ value: mode, label: t(`routing.unknownEvidence.${mode}` as const) }));
 
   return (
     <div className="page" data-page="routing">
@@ -553,6 +627,7 @@ export default function RoutingProfiles({
 
       {loadError ? <Notice tone="err">{t("routing.loadFailed")}: {loadError}</Notice> : null}
       {status ? <Notice tone={status.ok ? "ok" : "err"}>{status.message}</Notice> : null}
+      {loaded && !loadError && profiles.length === 0 && !draft ? <p className="muted">{t("routing.empty")}</p> : null}
 
       {profiles.length > 0 ? (
         <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -621,15 +696,16 @@ export default function RoutingProfiles({
                     <div className="model-grid">
                       <label className="field-label">
                         <code>provider</code>
-                        <select
-                          className="input"
+                        <Select
+                          fullWidth
                           required
                           value={candidate.provider}
-                          onChange={event => updateCandidate(index, "provider", event.target.value)}
-                        >
-                          <option value="" disabled>{t("routing.none")}</option>
-                          {candidateProviders.map(provider => <option key={provider} value={provider}>{provider}</option>)}
-                        </select>
+                          onChange={provider => updateCandidate(index, "provider", provider)}
+                          options={[
+                            { value: "", label: t("routing.none"), disabled: true },
+                            ...candidateProviders.map(provider => ({ value: provider, label: provider })),
+                          ]}
+                        />
                       </label>
                       <label className="field-label">
                         <code>model</code>
@@ -699,21 +775,22 @@ export default function RoutingProfiles({
               {BOOLEAN_REQUIREMENTS.map(key => (
                 <label key={key} className="field-label">
                   <code>{key}</code>
-                  <select
-                    className="input"
+                  <Select
+                    fullWidth
                     value={draft.require[key]}
-                    onChange={event => setDraft(current => current ? {
+                    onChange={value => setDraft(current => current ? {
                       ...current,
                       require: {
                         ...current.require,
-                        [key]: event.target.value as OptionalBoolean,
+                        [key]: value as OptionalBoolean,
                       },
                     } : current)}
-                  >
-                    <option value="">{t("routing.none")}</option>
-                    <option value="true">{t("routing.yes")}</option>
-                    <option value="false">{t("routing.no")}</option>
-                  </select>
+                    options={[
+                      { value: "", label: t("routing.none") },
+                      { value: "true", label: t("routing.yes") },
+                      { value: "false", label: t("routing.no") },
+                    ]}
+                  />
                 </label>
               ))}
             </div>
@@ -760,21 +837,18 @@ export default function RoutingProfiles({
             </label>
             <label className="field-label">
               <code>onUnknownCost</code>
-              <select
-                className="input"
+              <Select
+                fullWidth
                 value={draft.limits.onUnknownCost}
-                onChange={event => setDraft(current => current ? {
+                onChange={value => setDraft(current => current ? {
                   ...current,
                   limits: {
                     ...current.limits,
-                    onUnknownCost: event.target.value as UnknownCostCapMode,
+                    onUnknownCost: value as UnknownCostCapMode,
                   },
                 } : current)}
-              >
-                {UNKNOWN_COST_CAP_OPTIONS.map(mode => (
-                  <option key={mode} value={mode}>{t(`routing.unknownEvidence.${mode}` as const)}</option>
-                ))}
-              </select>
+                options={UNKNOWN_COST_CAP_OPTIONS.map(mode => ({ value: mode, label: t(`routing.unknownEvidence.${mode}` as const) }))}
+              />
             </label>
           </fieldset>
 
@@ -784,24 +858,141 @@ export default function RoutingProfiles({
               {UNKNOWN_EVIDENCE_KEYS.map(key => (
                 <label key={key} className="field-label">
                   <code>{key}</code>
-                  <select
-                    className="input"
+                  <Select
+                    fullWidth
                     value={draft.unknownEvidence[key]}
-                    onChange={event => setDraft(current => current ? {
+                    onChange={value => setDraft(current => current ? {
                       ...current,
                       unknownEvidence: {
                         ...current.unknownEvidence,
-                        [key]: event.target.value as UnknownEvidenceMode,
+                        [key]: value as UnknownEvidenceMode,
                       },
                     } : current)}
-                  >
-                    {UNKNOWN_EVIDENCE_OPTIONS.map(mode => (
-                      <option key={mode} value={mode}>{t(`routing.unknownEvidence.${mode}` as const)}</option>
-                    ))}
-                  </select>
+                    options={unknownEvidenceOptions}
+                  />
                 </label>
               ))}
             </div>
+          </fieldset>
+
+          <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
+            <legend className="field-label">{t("routing.compatibility.title")}</legend>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={draft.compatibility.enabled}
+                onChange={event => setDraft(current => current ? {
+                  ...current,
+                  compatibility: { ...current.compatibility, enabled: event.target.checked },
+                } : current)}
+              />
+              {t("routing.compatibility.enabled")}
+            </label>
+            {draft.compatibility.enabled ? (
+              <div className="model-grid" style={{ marginTop: 10 }}>
+                <div className="field-label" style={{ gridColumn: "1 / -1" }}>
+                  {t("routing.compatibility.requiredSuites")}
+                  {catalogError ? (
+                    <div style={{ marginTop: 6 }}>
+                      <Notice tone="warn">{t("routing.compatibility.catalogUnavailable")}</Notice>
+                    </div>
+                  ) : null}
+                  {catalogSuites.length > 0 ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+                      {catalogSuites.map(suite => (
+                        <label key={suite.key} className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={suiteSelected(draft.compatibility.requiredSuites, suite)}
+                            onChange={event => setDraft(current => {
+                              if (!current) return current;
+                              const selected = event.target.checked;
+                              const requiredSuites = selected
+                                ? [...current.compatibility.requiredSuites, { suiteId: suite.suiteId, evidenceLayer: suite.evidenceLayer }]
+                                : current.compatibility.requiredSuites.filter(row =>
+                                  !(row.suiteId === suite.suiteId && row.evidenceLayer === suite.evidenceLayer));
+                              return {
+                                ...current,
+                                compatibility: { ...current.compatibility, requiredSuites },
+                              };
+                            })}
+                          />
+                          <span>
+                            {suite.suiteId}
+                            {" "}
+                            <span className="muted">
+                              ({t(`routing.compatibility.layer.${suite.evidenceLayer}` as const)})
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                <label className="field-label">
+                  {t("routing.compatibility.minStatus")}
+                  <Select
+                    fullWidth
+                    value={draft.compatibility.minStatus}
+                    onChange={value => setDraft(current => current ? {
+                      ...current,
+                      compatibility: {
+                        ...current.compatibility,
+                        minStatus: value as RoutingProfileDraft["compatibility"]["minStatus"],
+                      },
+                    } : current)}
+                    options={[
+                      { value: "", label: t("routing.none") },
+                      { value: "PROBED", label: t("lab.verdict.PROBED") },
+                      { value: "VERIFIED", label: t("lab.verdict.VERIFIED") },
+                    ]}
+                  />
+                </label>
+                <label className="field-label">
+                  {compatibilityFieldLabels.maxEvidenceAgeMs}
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    value={draft.compatibility.maxEvidenceAgeMs}
+                    onChange={event => setDraft(current => current ? {
+                      ...current,
+                      compatibility: { ...current.compatibility, maxEvidenceAgeMs: event.target.value },
+                    } : current)}
+                  />
+                </label>
+                <label className="field-label">
+                  {compatibilityFieldLabels.unknownEvidence}
+                  <Select
+                    fullWidth
+                    value={draft.compatibility.unknownEvidence}
+                    onChange={value => setDraft(current => current ? {
+                      ...current,
+                      compatibility: {
+                        ...current.compatibility,
+                        unknownEvidence: value as UnknownEvidenceMode,
+                      },
+                    } : current)}
+                    options={unknownEvidenceOptions}
+                  />
+                </label>
+                <label className="field-label">
+                  {compatibilityFieldLabels.degradedEvidence}
+                  <Select
+                    fullWidth
+                    value={draft.compatibility.degradedEvidence}
+                    onChange={value => setDraft(current => current ? {
+                      ...current,
+                      compatibility: {
+                        ...current.compatibility,
+                        degradedEvidence: value as UnknownEvidenceMode,
+                      },
+                    } : current)}
+                    options={unknownEvidenceOptions}
+                  />
+                </label>
+              </div>
+            ) : null}
           </fieldset>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -820,6 +1011,8 @@ export default function RoutingProfiles({
         </form>
       ) : null}
 
+      {/* A dry-run form is dead weight until an existing profile is selected to evaluate. */}
+      {selected && (
       <div className="panel" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
         <h3>{t("routing.dryRun")}</h3>
         <label className="field-label" htmlFor="routing-context">
@@ -902,6 +1095,8 @@ export default function RoutingProfiles({
         ) : null}
       </div>
 
+      )}
+      {profiles.length > 0 && (
       <div className="panel" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
         <h3>{t("routing.analytics")}</h3>
         {analytics ? (
@@ -942,6 +1137,7 @@ export default function RoutingProfiles({
           <p className="muted">{t("routing.analyticsEmpty")}</p>
         )}
       </div>
+      )}
     </div>
   );
 }

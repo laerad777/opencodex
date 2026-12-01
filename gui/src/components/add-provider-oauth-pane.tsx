@@ -1,7 +1,11 @@
 import { IconLock } from "../icons";
 import { useT } from "../i18n/shared";
-import { LoginUrlBlock } from "./login-url-block";
+import { LoginHint } from "./login-url-block";
+import type { BrowserLaunch } from "../oauth-browser-launch";
+import { OpenBrowserPrefToggle } from "./open-browser-pref-toggle";
 import type { CatalogPreset } from "./provider-catalog/provider-presets";
+import { oauthLabel } from "../pages/providers-shared";
+import { sharedLoginRow } from "./shared-login-row";
 
 export function AddProviderOAuthPane({
   preset,
@@ -10,11 +14,19 @@ export function AddProviderOAuthPane({
   oauthMsg,
   oauthMsgTone,
   oauthUrl,
+  oauthDeviceCode,
+  oauthInstructions,
+  oauthBrowserLaunch,
   manualCode,
   manualCodeBusy,
   manualCodeMsg,
   manualCodeOk,
+  ownerLoggedIn = false,
+  saving = false,
+  error = "",
   onRequestLogin,
+  onUseExistingLogin,
+  onCancelLogin,
   onUseApiKeyInstead,
   onManualCodeChange,
   onSubmitManualCode,
@@ -26,82 +38,85 @@ export function AddProviderOAuthPane({
   oauthMsg: string;
   oauthMsgTone: "ok" | "warn";
   oauthUrl: string;
+  oauthDeviceCode?: string;
+  oauthInstructions?: string;
+  oauthBrowserLaunch?: BrowserLaunch;
   manualCode: string;
   manualCodeBusy: boolean;
   manualCodeMsg: string;
   manualCodeOk: boolean;
+  /** A shared-login preset whose owner login is already signed in adds its row without a new login. */
+  ownerLoggedIn?: boolean;
+  saving?: boolean;
+  error?: string;
   onRequestLogin: (providerId: string) => void;
+  onUseExistingLogin?: () => void;
+  onCancelLogin: (providerId: string) => void;
   onUseApiKeyInstead: () => void;
   onManualCodeChange: (value: string) => void;
   onSubmitManualCode: (providerId: string) => void;
   onBack: () => void;
 }) {
   const t = useT();
+  const sharedRow = sharedLoginRow(preset);
+  const ownerLabel = sharedRow ? oauthLabel(preset.oauthProvider!) : preset.label;
+  const reuseLogin = sharedRow !== undefined && ownerLoggedIn && onUseExistingLogin !== undefined;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div className="muted text-control">{preset.note ?? t("modal.oauthDefaultNote")}</div>
-      {oauthSupported.includes(preset.oauthProvider ?? "") ? (
-        <button type="button" className="btn btn-primary" onClick={() => onRequestLogin(preset.oauthProvider!)} disabled={oauthBusy}
+      {sharedRow && (
+        <div className="muted text-control">{t("modal.sharedLoginNote", { label: preset.label, provider: ownerLabel })}</div>
+      )}
+      {reuseLogin ? (
+        <button type="button" className="btn btn-primary" onClick={onUseExistingLogin} disabled={saving || oauthBusy}
           style={{ width: "100%", padding: "12px 16px" }}>
-          <IconLock />{oauthBusy ? t("modal.waitingBrowser") : t("modal.logInWith", { label: preset.label })}
+          <IconLock />{t("modal.addWithExistingLogin", { label: preset.label, provider: ownerLabel })}
         </button>
+      ) : oauthSupported.includes(preset.oauthProvider ?? "") ? (
+        <>
+          <button type="button" className="btn btn-primary" onClick={() => onRequestLogin(preset.oauthProvider!)} disabled={oauthBusy}
+            style={{ width: "100%", padding: "12px 16px" }}>
+            <IconLock />{oauthBusy ? t("modal.waitingBrowser") : t("modal.logInWith", { label: ownerLabel })}
+          </button>
+          {!oauthBusy && <OpenBrowserPrefToggle />}
+        </>
       ) : (
         <div className="text-control" style={{ color: "var(--amber)", background: "var(--amber-soft)", border: "1px solid var(--amber)", borderRadius: "var(--radius-sm)", padding: "10px 12px" }}>
           {t("modal.oauthComingSoon", { label: preset.label })}
         </div>
       )}
-      {oauthMsg && (
+      {error && <div className="text-label" style={{ color: "var(--amber)" }}>{error}</div>}
+      {oauthMsg && (!oauthBusy || oauthMsg !== oauthInstructions) && (
         <div className="text-label" style={{ color: oauthMsgTone === "warn" ? "var(--amber)" : "var(--accent-hover)" }}>
           {oauthMsg}
         </div>
       )}
-      {oauthBusy && <LoginUrlBlock url={oauthUrl} />}
       {oauthBusy && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div className="muted text-label">
-            {t("prov.pasteRedirectHint")}
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              value={manualCode}
-              onChange={e => onManualCodeChange(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === "Enter" && preset.oauthProvider) {
-                  e.preventDefault();
-                  onSubmitManualCode(preset.oauthProvider);
-                }
-              }}
-              placeholder={t("prov.pasteRedirect")}
-              aria-label={t("prov.pasteRedirect")}
-              disabled={manualCodeBusy}
-              className="input text-label"
-              style={{ flex: 1 }}
-            />
-            <button
-              className="btn btn-ghost"
-              type="button"
-              disabled={manualCodeBusy || !manualCode.trim() || !preset.oauthProvider}
-              onClick={() => preset.oauthProvider && onSubmitManualCode(preset.oauthProvider)}
-            >
-              {manualCodeBusy ? t("prov.pasteSubmitting") : t("prov.pasteSubmit")}
-            </button>
-          </div>
-          {manualCodeMsg && (
-            <div className="text-label" style={{ color: manualCodeOk ? "var(--accent-hover)" : "var(--amber)" }}>
-              {manualCodeMsg}
-            </div>
-          )}
-        </div>
+        <LoginHint
+          providerId={preset.oauthProvider}
+          hint={{ url: oauthUrl, deviceCode: oauthDeviceCode, instructions: oauthInstructions, browserLaunch: oauthBrowserLaunch }}
+          paste={{
+            value: manualCode,
+            busy: manualCodeBusy,
+            disabled: !preset.oauthProvider,
+            message: manualCodeMsg,
+            ok: manualCodeOk,
+            onChange: onManualCodeChange,
+            onSubmit: () => { if (preset.oauthProvider) onSubmitManualCode(preset.oauthProvider); },
+          }}
+        />
       )}
       <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 2 }}>
         <button type="button" className="link-btn" onClick={onUseApiKeyInstead}>
           {t("modal.useApiKeyInstead")}
         </button>
         <div style={{ flex: 1 }} />
+        {oauthBusy && preset.oauthProvider && (
+          <button type="button" className="btn btn-ghost" onClick={() => onCancelLogin(preset.oauthProvider!)}>
+            {t("common.cancel")}
+          </button>
+        )}
         <button type="button" className="btn btn-ghost" onClick={onBack}>{t("modal.back")}</button>
       </div>
     </div>

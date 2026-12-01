@@ -1,350 +1,163 @@
 #!/usr/bin/env bun
-/**
- * Release helper (jawcode-style, single package). Not shipped in the npm tarball.
- *
- * Usage:
- *   bun scripts/release.ts <version> [--tag latest|preview] [--publish]
- *       Preflight (clean tree + dependency audit + typecheck + tests + privacy scan) → bump package.json → commit → push →
- *       wait for Cross-platform CI → dispatch the Release workflow → watch it.
- *       The version bump commit/push is real; the Release workflow publish step is dry-run by default.
- *       Pass --publish to publish.
+/** Dispatch the trusted dev release workflow for a CI-verified source commit.
+ * Usage: bun scripts/release.ts latest|preview [full-source-sha] [--publish]
  *   bun scripts/release.ts watch
- *       Watch the most recent Release run.
- *
- * Example:  bun scripts/release.ts 0.1.0            # commit/push bump, workflow dry-run publish
- *           bun scripts/release.ts 0.1.0 --publish  # actually publish 0.1.0
- *
- * Requires: gh CLI (authed). Publishing is tokenless via Trusted Publishing (OIDC) — no NPM_TOKEN.
+ * The workflow derives and stamps the version. Publication defaults to dry-run.
  */
+import { join } from "node:path";
 import { commandInvocation } from "../src/lib/win-exec";
 
-const args = process.argv.slice(2);
-interface GhRun {
-  conclusion: string | null;
-  createdAt?: string;
+export { compareVersions as compareReleaseVersions } from "./version-line";
+
+const usage = "Usage: bun scripts/release.ts latest|preview [full-source-sha] [--publish] | watch";
+const fullSha = /^[0-9a-f]{40}$/;
+const releaseRepository = "lidge-jun/opencodex";
+
+async function command(args: string[], label: string, env?: Record<string, string | undefined>): Promise<string> {
+  const [binary, ...rest] = args;
+  const invocation = commandInvocation(binary ?? "", rest);
+  const child = Bun.spawn([invocation.file, ...invocation.args], {
+    stdout: "pipe", stderr: "pipe",
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+    ...(invocation.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  const [exitCode, stdout] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ]);
+  // Child stderr may contain credentials, including on authentication or resolver errors.
+  if (exitCode !== 0) throw new Error(`${label} failed (exit ${exitCode})`);
+  return stdout.trim();
+}
+
+/** Like {@link command}, but the operator sees the child's stdout live; stderr stays captured and unprinted. */
+async function streamCommand(args: string[], label: string): Promise<void> {
+  const [binary, ...rest] = args;
+  const invocation = commandInvocation(binary ?? "", rest);
+  const child = Bun.spawn([invocation.file, ...invocation.args], {
+    stdout: "inherit", stderr: "pipe",
+    ...(invocation.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  const [exitCode] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  if (exitCode !== 0) throw new Error(`${label} failed (exit ${exitCode})`);
+}
+
+interface ReleaseRun {
+  createdAt: string;
   databaseId: number;
   headSha: string;
+  headBranch: string;
+  event: string;
+  workflowDatabaseId: number;
   status: string;
   url: string;
 }
 
-interface CommandResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}
+const githubRepo = `github.com/${releaseRepository}`;
+const runUrlPrefix = `https://github.com/${releaseRepository}/actions/runs/`;
 
-const CI_WORKFLOW = "ci.yml";
-const SERVICE_WORKFLOW = "service-lifecycle.yml";
-const CI_WAIT_TIMEOUT_MS = 20 * 60 * 1000;
-const CI_POLL_MS = 10 * 1000;
-
-async function runQuiet(command: string[]): Promise<CommandResult> {
-  // Windows exposes npm and gh as `.cmd` shims. A shell-less spawn of a bare
-  // `npm` skips PATHEXT entirely and refuses `.cmd` targets outright, so this
-  // preflight — the first thing a release does — aborted before invoking a
-  // single command, and the release-helper tests saw exit 1 with an empty call
-  // log. `commandInvocation` is the module the CLI already uses for exactly
-  // this, escaping included; do not hand-roll a second resolver here.
-  const [bin, ...rest] = command;
-  const invocation = commandInvocation(bin ?? "", rest);
-  const proc = Bun.spawn([invocation.file, ...invocation.args], {
-    stdout: "pipe",
-    stderr: "pipe",
-    // Load-bearing on the `cmd.exe /d /s /c` path: the invocation is already a
-    // fully escaped command LINE, so re-quoting it would corrupt the arguments.
-    ...(invocation.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
-}
-
-/**
- * Capture stdout from a command, failing loudly on a non-zero exit.
- *
- * Everything in this script goes through `commandInvocation` rather than
- * `Bun.$`. The shell form looked equivalent but is not on Windows: a test that
- * puts shims on PATH writes an extension-less launcher (shebang), a `.js`, and a
- * `.cmd`. Unix honours the shebang launcher; Windows cannot execute it and the
- * built-in shell does not retry as `.cmd`, so `$` walked past the shim straight
- * to the real `git` — the branch guard then saw `dev` instead of the faked
- * `main` and aborted before a single command was logged. That is what made four
- * release-helper tests fail on windows-latest only, with an empty call log.
- */
-async function capture(command: string[]): Promise<string> {
-  const result = await runQuiet(command);
-  if (result.exitCode !== 0) {
-    console.error(`✗ ${command.join(" ")} failed (exit ${result.exitCode})`);
-    if (result.stderr) console.error(result.stderr);
-    process.exit(1);
+function runIdFromDispatch(output: string): number {
+  const urls = output.split(/\s+/).filter(part => part.startsWith("https://"));
+  if (urls.length !== 1 || !urls[0]!.startsWith(runUrlPrefix)) {
+    throw new Error("Dispatch did not return one identifiable release run URL; inspect Actions manually before retrying");
   }
-  return result.stdout;
-}
-
-/** Run a command with its output attached to this terminal; abort on failure. */
-async function runLoud(command: string[]): Promise<void> {
-  const [bin, ...rest] = command;
-  const invocation = commandInvocation(bin ?? "", rest);
-  const proc = Bun.spawn([invocation.file, ...invocation.args], {
-    stdout: "inherit",
-    stderr: "inherit",
-    ...(invocation.options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-  });
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    console.error(`✗ ${command.join(" ")} failed (exit ${exitCode})`);
-    process.exit(1);
+  const idText = urls[0]!.slice(runUrlPrefix.length);
+  const id = Number(idText);
+  if (!/^[1-9][0-9]*$/.test(idText) || !Number.isSafeInteger(id)) {
+    throw new Error("Dispatch returned an invalid release run ID; inspect Actions manually before retrying");
   }
+  return id;
 }
 
-async function readPackageName(): Promise<string> {
-  try {
-    const pkg = JSON.parse(await Bun.file("package.json").text()) as { name?: unknown };
-    if (typeof pkg.name !== "string" || !pkg.name) {
-      console.error("✗ package.json is missing a valid name");
-      process.exit(1);
+function parseRuns(raw: string): ReleaseRun[] {
+  let result: unknown;
+  try { result = JSON.parse(raw); } catch { throw new Error("Invalid release run listing"); }
+  if (!Array.isArray(result)) throw new Error("Invalid release run listing");
+  return result as ReleaseRun[];
+}
+
+async function watchRun(id: number): Promise<void> {
+  console.log(`Watching release run ${id}: ${runUrlPrefix}${id}`);
+  // Stream gh's progress and final job states (#8330); its stderr may carry credentials and stays private.
+  await streamCommand(["gh", "run", "watch", String(id), "--repo", githubRepo, "--exit-status", "--interval", "10"], "Release run watch");
+}
+
+async function waitForReleaseWorkflowRun(workflowId: number, id: number, startedAt: number): Promise<ReleaseRun> {
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const raw = await command(["gh", "run", "list", "--workflow", "release.yml", "--branch", "dev",
+      "--repo", githubRepo, "--event", "workflow_dispatch", "--limit", "100", "--json", "createdAt,databaseId,headSha,status,url,headBranch,event,workflowDatabaseId"], "Release run lookup");
+    const matching = parseRuns(raw).filter(run => run?.databaseId === id);
+    if (matching.length > 1) throw new Error("Release run lookup returned duplicate run IDs");
+    const run = matching[0];
+    if (run) {
+      if (typeof run.headSha !== "string" || !fullSha.test(run.headSha)
+        || run.headBranch !== "dev" || run.event !== "workflow_dispatch" || run.workflowDatabaseId !== workflowId
+        || run.url !== `${runUrlPrefix}${id}` || typeof run.createdAt !== "string"
+        || !Number.isFinite(Date.parse(run.createdAt)) || Date.parse(run.createdAt) < startedAt
+        || typeof run.status !== "string" || !run.status) {
+        throw new Error(`Release run ${id} does not match the dispatched workflow; inspect Actions manually`);
+      }
+      return run;
     }
-    return pkg.name;
-  } catch (error) {
-    console.error(`✗ failed to read package.json: ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(1);
+    await Bun.sleep(2_000);
   }
-}
-
-async function npmVersionExists(packageName: string, version: string): Promise<boolean> {
-  const result = await runQuiet(["npm", "view", `${packageName}@${version}`, "version"]);
-  if (result.exitCode === 0) return true;
-
-  const output = `${result.stdout}\n${result.stderr}`;
-  if (output.includes("E404") || output.includes("No match found")) return false;
-
-  console.error(`✗ failed to check npm version ${packageName}@${version}`);
-  if (result.stderr) console.error(result.stderr);
-  process.exit(1);
-}
-
-async function remoteTagSha(tagName: string): Promise<string | null> {
-  const result = await runQuiet(["git", "ls-remote", "origin", `refs/tags/${tagName}`, `refs/tags/${tagName}^{}`]);
-  if (result.exitCode !== 0) {
-    console.error(`✗ failed to check remote tag ${tagName}`);
-    if (result.stderr) console.error(result.stderr);
-    process.exit(1);
-  }
-
-  const lines = result.stdout.split("\n").filter(Boolean);
-  const peeled = lines.find(line => line.endsWith(`refs/tags/${tagName}^{}`));
-  const exact = lines.find(line => line.endsWith(`refs/tags/${tagName}`));
-  const selected = peeled ?? exact;
-  return selected ? selected.split(/\s+/)[0] ?? null : null;
-}
-
-async function githubReleaseExists(tagName: string): Promise<boolean> {
-  const result = await runQuiet(["gh", "release", "view", tagName, "--json", "tagName"]);
-  if (result.exitCode === 0) return true;
-
-  const output = `${result.stdout}\n${result.stderr}`.toLowerCase();
-  if (output.includes("release not found") || output.includes("not found")) return false;
-
-  console.error(`✗ failed to check GitHub Release ${tagName}`);
-  if (result.stderr) console.error(result.stderr);
-  process.exit(1);
-}
-
-async function assertUnusedReleaseVersion(packageName: string, version: string): Promise<void> {
-  const releaseTag = `v${version}`;
-  const [npmUsed, tagSha, releaseUsed] = await Promise.all([
-    npmVersionExists(packageName, version),
-    remoteTagSha(releaseTag),
-    githubReleaseExists(releaseTag),
-  ]);
-
-  const failures: string[] = [];
-  if (npmUsed) failures.push(`- npm already has ${packageName}@${version}`);
-  if (tagSha) failures.push(`- remote Git tag ${releaseTag} already exists at ${tagSha}`);
-  if (releaseUsed) failures.push(`- GitHub Release ${releaseTag} already exists`);
-
-  if (failures.length > 0) {
-    console.error(`✗ release version ${version} is already partially or fully used:`);
-    console.error(failures.join("\n"));
-    console.error("Choose the next unused patch version, or make an explicit human decision to repair public metadata.");
-    process.exit(1);
-  }
+  throw new Error(`Timed out locating release run ${id}; inspect Actions manually before retrying`);
 }
 
 async function watchLatest(): Promise<void> {
-  const id = await capture(["gh", "run", "list", "--workflow", "release.yml", "--limit", "1", "--json", "databaseId", "-q", ".[0].databaseId"]);
-  if (!id) { console.error("No Release runs found yet."); process.exit(1); }
-  await watchRun(id);
+  const raw = await command(["gh", "run", "list", "--workflow", "release.yml", "--branch", "dev", "--event", "workflow_dispatch",
+    "--repo", githubRepo, "--limit", "1", "--json", "createdAt,databaseId,headSha,status,url"], "Release run lookup");
+  const runs = parseRuns(raw);
+  const run = runs[0];
+  if (runs.length !== 1 || !run || !Number.isSafeInteger(run.databaseId) || run.databaseId <= 0
+    || run.url !== `${runUrlPrefix}${run.databaseId}`) throw new Error("No identifiable dev release run found");
+  await watchRun(run.databaseId);
 }
 
-async function watchRun(id: string | number): Promise<void> {
-  console.log(`→ watching Release run ${id}`);
-  await runLoud(["gh", "run", "watch", String(id), "--exit-status", "--interval", "10"]);
-}
-
-async function waitForReleaseWorkflowRun(sha: string, branch: string, createdAfterIso: string): Promise<GhRun> {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  let attempt = 1;
-  while (Date.now() < deadline) {
-    const raw = await capture(["gh", "run", "list", "--workflow", "release.yml", "--branch", branch, "--commit", sha, "--limit", "20", "--json", "createdAt,databaseId,headSha,status,url"]);
-    const runs = (JSON.parse(raw) as GhRun[])
-      .filter(run => run.headSha === sha)
-      .filter(run => !run.createdAt || run.createdAt >= createdAfterIso)
-      .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
-    const run = runs[0];
-    if (run) {
-      console.log(`→ Release workflow run found: ${run.url}`);
-      return run;
-    }
-    console.log(`→ waiting for dispatched Release run (${sha.slice(0, 7)}) attempt ${attempt}`);
-    attempt += 1;
-    await Bun.sleep(5_000);
+async function main(args: string[]): Promise<void> {
+  const [channel, ...options] = args;
+  if (channel === "watch" && options.length === 0) { await watchLatest(); return; }
+  if (channel !== "latest" && channel !== "preview") throw new Error(usage);
+  let requestedSha: string | undefined;
+  let publish = false;
+  for (const option of options) {
+    if (option === "--publish" && !publish) publish = true;
+    else if (fullSha.test(option) && !requestedSha) requestedSha = option;
+    else throw new Error(usage);
   }
-  console.error(`✗ timed out waiting for dispatched Release workflow run on ${sha}`);
-  process.exit(1);
-}
-
-async function listCiRuns(sha: string, workflow: string = CI_WORKFLOW): Promise<GhRun[]> {
-  const raw = await capture(["gh", "run", "list", "--workflow", workflow, "--commit", sha, "--limit", "20", "--json", "conclusion,databaseId,headSha,status,url"]);
-  const runs = JSON.parse(raw) as GhRun[];
-  return runs.filter(run => run.headSha === sha);
-}
-
-async function waitForSuccessfulCi(sha: string, workflow: string = CI_WORKFLOW, label = "Cross-platform CI"): Promise<GhRun> {
-  const deadline = Date.now() + CI_WAIT_TIMEOUT_MS;
-  let attempt = 1;
-  while (Date.now() < deadline) {
-    const runs = await listCiRuns(sha, workflow);
-    const successful = runs.find(run => run.status === "completed" && run.conclusion === "success");
-    if (successful) {
-      console.log(`→ ${label} passed: ${successful.url}`);
-      return successful;
-    }
-
-    const failed = runs.find(run => run.status === "completed" && run.conclusion && run.conclusion !== "success");
-    if (failed) {
-      console.error(`✗ ${label} failed for ${sha}: ${failed.url}`);
-      process.exit(1);
-    }
-
-    const state = runs.length > 0
-      ? runs.map(run => `${run.status}${run.conclusion ? `/${run.conclusion}` : ""}`).join(", ")
-      : "not started yet";
-    console.log(`→ waiting for ${label} (${sha.slice(0, 7)}) attempt ${attempt}: ${state}`);
-    attempt += 1;
-    await Bun.sleep(CI_POLL_MS);
+  if (process.env.GITHUB_REPOSITORY !== undefined && process.env.GITHUB_REPOSITORY !== releaseRepository) {
+    throw new Error(`GITHUB_REPOSITORY must be ${releaseRepository}`);
   }
-
-  console.error(`✗ timed out waiting for ${label} on ${sha}`);
-  process.exit(1);
-}
-
-async function _remoteMainSha(): Promise<string> {
-  const out = await capture(["git", "ls-remote", "origin", "refs/heads/main"]);
-  const [sha] = out.split(/\s+/);
-  if (!sha) {
-    console.error("✗ could not resolve origin/main");
-    process.exit(1);
+  const token = process.env.GH_TOKEN === undefined
+    ? await command(["gh", "auth", "token", "--hostname", "github.com"], "GitHub authentication")
+    : process.env.GH_TOKEN;
+  if (!token || /\s/.test(token)) throw new Error("GitHub authentication returned an invalid token");
+  const resolver = join(import.meta.dir, "..", ".github", "scripts", "release-evidence.cjs");
+  const output = await command(["node", resolver, "resolve", ...(requestedSha ? [requestedSha] : [])],
+    "Release evidence resolution", { GH_TOKEN: token, GITHUB_REPOSITORY: releaseRepository });
+  let evidence: { sourceSha?: unknown; ciRunId?: unknown };
+  try { evidence = JSON.parse(output) as typeof evidence; }
+  catch { throw new Error("Evidence resolver returned invalid JSON"); }
+  if (!evidence || typeof evidence.sourceSha !== "string" || !fullSha.test(evidence.sourceSha)
+    || !Number.isSafeInteger(evidence.ciRunId) || Number(evidence.ciRunId) <= 0
+    || (requestedSha !== undefined && evidence.sourceSha !== requestedSha)) {
+    throw new Error("Evidence resolver returned an invalid source or CI run identity");
   }
-  return sha;
+  console.log(`Selected source ${evidence.sourceSha} from CI run ${evidence.ciRunId}; ${publish ? "publication requested" : "dry run"}.`);
+  const workflowIdText = await command(["gh", "api", `repos/${releaseRepository}/actions/workflows/release.yml`, "--hostname", "github.com", "--jq", ".id"], "Release workflow identity lookup");
+  const workflowId = Number(workflowIdText);
+  if (!/^[1-9][0-9]*$/.test(workflowIdText) || !Number.isSafeInteger(workflowId)) throw new Error("Invalid release workflow identity");
+  const startedAt = Math.floor(Date.now() / 1000) * 1000;
+  const dispatched = await command(["gh", "workflow", "run", "release.yml", "--repo", githubRepo, "--ref", "dev", "-f", `tag=${channel}`,
+    "-f", `expected-sha=${evidence.sourceSha}`, "-f", `dry-run=${!publish}`], "Release workflow dispatch");
+  const id = runIdFromDispatch(dispatched);
+  const releaseRun = await waitForReleaseWorkflowRun(workflowId, id, startedAt);
+  await watchRun(releaseRun.databaseId);
 }
 
-/** Live (network) head of a remote branch — never the local remote-tracking ref. */
-async function remoteBranchHead(branch: string): Promise<string> {
-  const out = await capture(["git", "ls-remote", "origin", `refs/heads/${branch}`]);
-  const [sha] = out.split(/\s+/);
-  if (!sha) {
-    console.error(`✗ could not resolve origin/${branch}`);
-    process.exit(1);
-  }
-  return sha;
+if (import.meta.main) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(`Release: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
 }
-
-if (args[0] === "watch") {
-  await watchLatest();
-  process.exit(0);
-}
-
-const version = args[0];
-if (!version || !/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(version)) {
-  console.error("Usage: bun scripts/release.ts <version> [--tag latest|preview] [--publish]\n       bun scripts/release.ts watch");
-  process.exit(1);
-}
-const dryRun = !args.includes("--publish");
-
-// 1. Preflight — must be on main or preview, and local verification must pass.
-const branch = await capture(["git", "rev-parse", "--abbrev-ref", "HEAD"]);
-const allowedBranches = ["main", "preview"];
-const expectedTag = branch === "preview" ? "preview" : "latest";
-const tag = args.includes("--tag") ? (args[args.indexOf("--tag") + 1] ?? expectedTag) : expectedTag;
-if (tag !== expectedTag) {
-  console.error(`Release tag mismatch: ${branch} releases must use npm dist-tag '${expectedTag}' (got '${tag}').`);
-  process.exit(1);
-}
-if (branch === "preview" && !version.includes("-preview.")) {
-  console.error(`Preview releases must use a preview prerelease version (got ${version}).`);
-  process.exit(1);
-}
-if (branch === "main" && version.includes("-")) {
-  console.error(`Main releases must use a stable semver version (got ${version}).`);
-  process.exit(1);
-}
-if (!allowedBranches.includes(branch)) { console.error(`✗ must be on ${allowedBranches.join(" or ")} (currently ${branch}).`); process.exit(1); }
-if ((await capture(["git", "status", "--porcelain"])).trim()) { console.error("✗ working tree not clean — commit or stash first."); process.exit(1); }
-const packageName = await readPackageName();
-console.log(`→ release metadata preflight (${packageName}@${version})`);
-await assertUnusedReleaseVersion(packageName, version);
-console.log("→ dependency audit");
-await runLoud(["bun", "run", "audit:high"]);
-console.log("→ typecheck");
-await runLoud(["bun", "x", "tsc", "--noEmit"]);
-console.log("→ test suite");
-await runLoud(["bun", "test", "--isolate", "tests"]);
-console.log("→ privacy scan");
-await runLoud(["bun", "run", "privacy:scan"]);
-
-// 2. Bump package.json only; the workflow creates the version tag after npm publish.
-console.log(`→ bump package.json → ${version}`);
-await runLoud(["npm", "version", version, "--no-git-tag-version"]);
-
-// 3. Commit + push the version bump.
-await runLoud(["git", "add", "package.json"]);
-await runLoud(["git", "commit", "-m", `release: v${version}`]);
-const releaseSha = await capture(["git", "rev-parse", "HEAD"]);
-console.log(`→ push origin ${branch}`);
-await runLoud(["git", "push", "origin", branch]);
-
-// 4. Wait for the pushed release commit to pass CI, then dispatch the Release workflow.
-console.log(`→ wait for Cross-platform CI (${releaseSha})`);
-await waitForSuccessfulCi(releaseSha);
-
-// The release bump always touches package.json, which is a service-lifecycle trigger path —
-// and release.yml's service gate requires an already-successful Service lifecycle run for
-// the release SHA. Wait for it too, or the dispatch races the still-running workflow.
-console.log(`→ wait for Service lifecycle (${releaseSha})`);
-await waitForSuccessfulCi(releaseSha, SERVICE_WORKFLOW, "Service lifecycle");
-
-// Live-remote guard: re-read the actual remote head over the network immediately
-// before dispatch. The local remote-tracking ref can be minutes stale, and the
-// workflow_dispatch below resolves a mutable branch — so this is the last chance
-// to refuse publishing an unaudited newer commit.
-const liveOriginSha = await remoteBranchHead(branch);
-if (liveOriginSha !== releaseSha) {
-  console.error(`✗ origin/${branch} moved while waiting for CI (${liveOriginSha} != ${releaseSha}); aborting release dispatch.`);
-  process.exit(1);
-}
-
-console.log(`→ dispatch Release (tag=${tag}, dry-run=${dryRun})`);
-const dispatchStartedAt = new Date(Date.now() - 5_000).toISOString();
-await runLoud(["gh", "workflow", "run", "release.yml", "--ref", branch, "-f", `version=${version}`, "-f", `tag=${tag}`, "-f", `expected-sha=${releaseSha}`, "-f", `dry-run=${String(dryRun)}`]);
-
-// 5. Watch it.
-const releaseRun = await waitForReleaseWorkflowRun(releaseSha, branch, dispatchStartedAt);
-await watchRun(releaseRun.databaseId);
-console.log(dryRun
-  ? "\n✓ Dry run complete. Re-run with --publish to publish for real."
-  : "\n✓ Published. Try:  npm install -g @bitkyc08/opencodex");

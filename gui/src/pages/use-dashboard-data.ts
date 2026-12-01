@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { classifyDataSurface } from "../data-surface";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useKeyedClientResource } from "../client-resource";
 import { replaceHash } from "../hash-routing";
 import { useI18n } from "../i18n/shared";
-import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
+import { openDesktopUpdatePage } from "../lib/desktop-shell";
+import { clearSessionListCache, readSessionListCache, writeSessionListCache } from "../session-list-cache";
 import {
   PROJECT_CONFIG_DIAGNOSTICS_POLL_MS,
   STARTUP_HEALTH_STALE_RETRY_MS,
   probeNeedsFastRetry,
+  mergeStartupProbe,
   seedStartupHealthFromSettings,
+  startupDesktopContext,
   type StartupHealthStatus,
 } from "../startup-health-ui";
 import {
@@ -23,6 +27,9 @@ import {
   normalizeInjectionSelection,
   type DashboardEpochRefs,
 } from "./dashboard-core-poll";
+import { usageSummary30dResourceKey } from "../usage-summary-resource";
+import { confirmsPlaintextV2Mode } from "../subagent-surface";
+import type { SubagentSurfaceAdvisory, SubagentSurfaceMode } from "../subagent-surface";
 import {
   type DashboardSection,
   type HealthData,
@@ -38,22 +45,26 @@ import {
   type UpdateCheckData,
   type UpdateJob,
   type UsageSummary30d,
+  type SidecarCodexApply,
   UPDATE_CHECK_MAX_AUTO_RETRIES,
   UPDATE_CHECK_RETRY_BASE_MS,
   defaultUpdateChannel,
   hashRequestsUpdateDialog,
   mergeSidecarSetting,
+  sidecarPatchForSave,
+  nextSidecarCodexApply,
   readDashboardSectionFromHash,
   requireJson,
-  sidecarModelOptions,
+  webSearchModelOptionsForPicker,
   visionModelOptions,
   useModalDialog,
 } from "./dashboard-shared";
+import { shadowCallSaveErrorKey } from "./models-shared";
 
 const CONTROLS_CACHE_PREFIX = "ocx.dash.controls.v1:";
 const OVERVIEW_CACHE_PREFIX = "ocx.dash.overview.v1:";
 const USAGE_CACHE_PREFIX = "ocx.dash.usage30d.v1:";
-const STARTUP_CACHE_PREFIX = "ocx.dash.startup.v1:";
+const STARTUP_CACHE_PREFIX = "ocx.dash.startup.v3:";
 const MA_MODE_CACHE_PREFIX = "ocx.dash.maMode.v1:";
 
 type CachedControls = {
@@ -67,7 +78,58 @@ type CachedOverview = {
   providers: ProviderInfo[];
 };
 
-type MaMode = "v1" | "default" | "v2";
+type MaMode = SubagentSurfaceMode;
+
+type CodexPreference = "codexAutoStart" | "codexDesktopAuthless" | "codexClientCompaction";
+type DashboardSettingsState = {
+  settings: SettingsData | null;
+  beforeSave: SettingsData | null;
+};
+type DashboardSettingsAction =
+  | { type: "polled"; settings: SettingsData }
+  | { type: "save-started"; key: CodexPreference; value: boolean }
+  | { type: "save-succeeded"; key: CodexPreference; settings: SettingsData }
+  | { type: "save-failed" }
+  | { type: "save-finished" }
+  | { type: "applied" };
+
+// Own both server snapshots and the local save/apply transaction. A poll has no
+// application receipt and must not overwrite a preference while it is being saved.
+function dashboardSettingsReducer(state: DashboardSettingsState, action: DashboardSettingsAction): DashboardSettingsState {
+  switch (action.type) {
+    case "polled":
+      if (state.beforeSave) return state;
+      return {
+        ...state,
+        settings: {
+          ...action.settings,
+          catalogRefreshPending: state.settings?.catalogRefreshPending === true || action.settings.catalogRefreshPending,
+        },
+      };
+    case "save-started":
+      if (!state.settings || state.beforeSave) return state;
+      return { beforeSave: state.settings, settings: { ...state.settings, [action.key]: action.value } };
+    case "save-succeeded":
+      if (!state.settings || !state.beforeSave) return state;
+      return {
+        ...state,
+        settings: {
+          ...state.settings,
+          [action.key]: action.settings[action.key],
+          catalogRefreshPending: action.key === "codexDesktopAuthless" || action.key === "codexClientCompaction"
+            ? true
+            : state.settings.catalogRefreshPending,
+          startupHealth: action.settings.startupHealth ?? state.settings.startupHealth,
+        },
+      };
+    case "save-failed":
+      return state.beforeSave ? { ...state, settings: state.beforeSave } : state;
+    case "save-finished":
+      return { ...state, beforeSave: null };
+    case "applied":
+      return state.settings ? { ...state, settings: { ...state.settings, catalogRefreshPending: false } } : state;
+  }
+}
 
 export function groupDashboardModels(models: ModelInfo[]): Array<[string, ModelInfo[]]> {
   const groups = new Map<string, ModelInfo[]>();
@@ -83,7 +145,7 @@ function controlsCacheKey(apiBase: string): string {
   return `${CONTROLS_CACHE_PREFIX}${apiBase}`;
 }
 
-export function useDashboardData(apiBase: string) {
+export function useDashboardData(apiBase: string, refreshEpoch = 0, targetKey?: string) {
   const { locale, t } = useI18n();
   // The hash is the source of truth for the active section (#dashboard, …).
   const [selectedSection, setSelectedSection] = useState<DashboardSection>(readDashboardSectionFromHash);
@@ -102,29 +164,50 @@ export function useDashboardData(apiBase: string) {
     [apiBase],
   );
   const cachedStartup = useMemo(() => {
-    const cached = readSessionListCache<StartupHealthStatus>(`${STARTUP_CACHE_PREFIX}${apiBase}`);
-    return cached === "error" ? null : cached;
+    const cached = readSessionListCache<{ status: StartupHealthStatus; desktopManaged: boolean }>(`${STARTUP_CACHE_PREFIX}${apiBase}`);
+    return cached && ["native", "protected", "unverified"].includes(cached.status) && typeof cached.desktopManaged === "boolean" ? cached : null;
   }, [apiBase]);
   const cachedMaMode = useMemo(
     () => readSessionListCache<MaMode>(`${MA_MODE_CACHE_PREFIX}${apiBase}`),
     [apiBase],
   );
   const [health, setHealth] = useState<HealthData | null>(() => cachedOverview?.health ?? null);
-  const [startupHealth, setStartupHealth] = useState<StartupHealthStatus | null>(() => cachedStartup);
+  const [startupHealth, setStartupHealth] = useState<StartupHealthStatus | null>(() => cachedStartup?.status ?? null);
   const [providers, setProviders] = useState<ProviderInfo[]>(() => cachedOverview?.providers ?? []);
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [settings, setSettings] = useState<SettingsData | null>(() => cachedControls?.settings ?? null);
+  const [settingsState, dispatchSettings] = useReducer(dashboardSettingsReducer, {
+    settings: cachedControls?.settings ?? null,
+    beforeSave: null,
+  });
+  const { settings } = settingsState;
+  const settingsSaving = settingsState.beforeSave !== null;
   const [sidecar, setSidecar] = useState<SidecarData | null>(() => cachedControls?.sidecar ?? null);
   const [shadowCall, setShadowCall] = useState<ShadowCallData | null>(() => cachedControls?.shadowCall ?? null);
   const [usage30d, setUsage30d] = useState<UsageSummary30d | null>(() => cachedUsage);
   const [sidecarSaving, setSidecarSaving] = useState(false);
+  const [sidecarCodexApply, setSidecarCodexApply] = useState<SidecarCodexApply | undefined>();
   const [shadowCallSaving, setShadowCallSaving] = useState(false);
+  const [shadowCallError, setShadowCallError] = useState<string | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
-  const [settingsSaving, setSettingsSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [maMode, setMaMode] = useState<MaMode>(() => cachedMaMode ?? "default");
-  const [maBusy, setMaBusy] = useState(false);
-  const [maHelpOpen, setMaHelpOpen] = useState(false);
+const [maBusy, setMaBusy] = useState(false);
+  const [maError, setMaError] = useState<string | null>(null);
+ /** The runtime's one-time advisory, and whether this page load has answered it. */
+  /**
+   * The runtime's one-time advisory and any staged base/v2 selection, each tagged with the
+   * endpoint it came from. This hook stays mounted across an endpoint switch, and clearing the
+   * state from an effect would be a cascading render, so the tag is what scopes them.
+   */
+  const [maAdvisoryState, setMaAdvisoryState] = useState<{ advisory: SubagentSurfaceAdvisory | null; apiBase: string } | null>(null);
+  const [maAdvisoryAnsweredFor, setMaAdvisoryAnsweredFor] = useState<string | null>(null);
+  const [pendingMaModeState, setPendingMaModeState] = useState<{ mode: Exclude<MaMode, "v1">; apiBase: string } | null>(null);
+  const maAdvisory = maAdvisoryState?.apiBase === apiBase ? maAdvisoryState.advisory : null;
+  const maAdvisoryAnswered = maAdvisoryAnsweredFor === apiBase;
+  const pendingMaMode = pendingMaModeState?.apiBase === apiBase ? pendingMaModeState.mode : null;
+  // Same endpoint tag: a capability read on one server must not offer the fourth option on another.
+  const [maPlaintextSupportState, setMaPlaintextSupportState] = useState<{ supports: boolean; apiBase: string } | null>(null);
+ const [maHelpOpen, setMaHelpOpen] = useState(false);
   const [effortCapHelpOpen, setEffortCapHelpOpen] = useState(false);
   const [shadowCallHelpOpen, setShadowCallHelpOpen] = useState(false);
   const [injectionModel, setInjectionModel] = useState<string>("");
@@ -182,7 +265,10 @@ export function useDashboardData(apiBase: string) {
     }
   }, []);
 
-  const startupHealthRef = useRef<StartupHealthStatus | null>(cachedStartup);
+  const startupHealthRef = useRef<StartupHealthStatus | null>(cachedStartup?.status ?? null);
+  const startupProbeAuthoritativeRef = useRef(false);
+  const startupDesktopRef = useRef(cachedStartup?.desktopManaged === true);
+  const startupTargetRef = useRef(apiBase);
   /** Bumped whenever the dedicated startup-health poll commits; core polls ignore older generations. */
   const startupHealthGenerationRef = useRef(0);
   const epochRefs = useRef<DashboardEpochRefs>({
@@ -196,10 +282,20 @@ export function useDashboardData(apiBase: string) {
 
   const startupHealthPoll = useKeyedClientResource(
     `dashboard-startup-health:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     (signal) => fetchStartupHealth(apiBase, signal),
     { pollMs: 30_000 },
   );
+
+  useEffect(() => {
+    if (startupTargetRef.current === apiBase) return;
+    startupTargetRef.current = apiBase;
+    startupHealthGenerationRef.current += 1;
+    startupHealthRef.current = cachedStartup?.status ?? null;
+    startupProbeAuthoritativeRef.current = false;
+    startupDesktopRef.current = cachedStartup?.desktopManaged === true;
+    setStartupHealth(startupHealthRef.current);
+  }, [apiBase, cachedStartup]);
 
   /*
    * `/api/startup-health` answers instantly from a 30s cache and resolves the real probe in the
@@ -218,23 +314,24 @@ export function useDashboardData(apiBase: string) {
   // Wave 1: status/uptime/providers must not wait on injection-model / usage.
   const overviewPoll = useKeyedClientResource(
     `dashboard-overview:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     (signal) => fetchDashboardOverview(apiBase, signal),
     { pollMs: 5000 },
   );
+  const overviewSurface = classifyDataSurface(overviewPoll, data => data.health === null, true);
   const overviewReady = health !== null || overviewPoll.data !== undefined;
 
   // Preferences that are just config — never gate on overview or injection.
   const maModePoll = useKeyedClientResource(
     `dashboard-ma-mode:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     (signal) => fetchDashboardMaMode(apiBase, signal),
     { pollMs: 5000 },
   );
 
   const sidecarPoll = useKeyedClientResource(
     `dashboard-sidecars:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     async (signal) => {
       const startupHealthGeneration = startupHealthGenerationRef.current;
       const data = await fetchDashboardSidecars(apiBase, signal, epochRefs);
@@ -245,7 +342,7 @@ export function useDashboardData(apiBase: string) {
 
   const settingsPoll = useKeyedClientResource(
     `dashboard-settings:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     async (signal) => {
       const startupHealthGeneration = startupHealthGenerationRef.current;
       const data = await fetchDashboardSettings(apiBase, signal, epochRefs);
@@ -257,45 +354,51 @@ export function useDashboardData(apiBase: string) {
   // Wave 2: heavier peers start after overview commits (or session seed) to cut contention.
   const multiAgentPoll = useKeyedClientResource(
     `dashboard-multi-agent:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     (signal) => fetchDashboardMultiAgent(apiBase, signal),
     { pollMs: 5000, enabled: overviewReady },
   );
 
   const usagePoll = useKeyedClientResource(
-    `dashboard-usage:${apiBase}`,
-    [apiBase],
+    usageSummary30dResourceKey(apiBase, "all", targetKey),
+    [apiBase, refreshEpoch, targetKey],
     (signal) => fetchDashboardUsage(apiBase, signal),
-    { pollMs: 60_000, enabled: overviewReady },
+    // 30d usage is documented ~5s cold; this shared key has four subscribers, so
+    // every one of them carries the same raised deadline (mount-order independent).
+    { enabled: overviewReady, pollMs: 60_000, deadlineMs: 60_000 },
   );
 
   const diagnosticsPoll = useKeyedClientResource(
     `dashboard-diagnostics:${apiBase}`,
-    [apiBase],
+    [apiBase, refreshEpoch],
     (signal) => fetchProjectConfigDiagnostics(apiBase, signal),
     { pollMs: PROJECT_CONFIG_DIAGNOSTICS_POLL_MS, enabled: overviewReady },
   );
 
   const modelsPoll = useKeyedClientResource(
     `dashboard-models:${apiBase}`,
-    [apiBase, error],
+    [apiBase, error, refreshEpoch],
     (signal) => fetchDashboardModels(apiBase, signal),
     { enabled: overviewReady && !error },
   );
 
+  /* oxlint-disable react/react-compiler -- mirror client-resource snapshots into mutable dashboard UI state that handlers also update */
   /* eslint-disable react-hooks/set-state-in-effect -- mirror client-resource snapshots into mutable dashboard UI state that handlers also update */
   useEffect(() => {
     if (startupHealthPoll.data !== undefined) {
       const probe = startupHealthPoll.data;
       startupHealthGenerationRef.current += 1;
-      setStartupHealth(probe.status);
-      startupHealthRef.current = probe.status;
+      const mapped = mergeStartupProbe(probe, startupDesktopRef.current);
+      setStartupHealth(mapped.status);
+      startupHealthRef.current = mapped.status;
+      startupProbeAuthoritativeRef.current = probe.status !== "error";
+      startupDesktopRef.current = mapped.desktopManaged;
       // Never persist hard errors — a cold SWR miss used to poison revisits.
       // A stale answer is a placeholder too: caching it makes the next visit start from
       // the server's guess instead of asking again.
-      if (probe.status !== "error" && !probe.stale) {
-        writeSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`, probe.status);
-      }
+      if (probe.status !== "error" && probe.status !== "at-risk" && !probe.stale) {
+        writeSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`, mapped);
+      } else clearSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`);
     }
   }, [startupHealthPoll.data, apiBase]);
 
@@ -316,8 +419,17 @@ export function useDashboardData(apiBase: string) {
   useEffect(() => {
     if (maModePoll.data === undefined) return;
     setMaMode(maModePoll.data.maMode);
+    setMaAdvisoryState({ advisory: maModePoll.data.advisory ?? null, apiBase });
+    setMaPlaintextSupportState({ supports: maModePoll.data.supportsPlaintextV2, apiBase });
     writeSessionListCache(`${MA_MODE_CACHE_PREFIX}${apiBase}`, maModePoll.data.maMode);
   }, [maModePoll.data, apiBase]);
+
+  // The runtime advertises the fourth mode with supportsPlaintextV2Mode, proven per
+  // apiBase by the live poll. A cached 'v2-plaintext' still renders as the stored
+  // selection, but it cannot prove this server accepts the write — the same apiBase
+  // may have been downgraded or replaced — so the option follows support only.
+  const maSupportsPlaintextV2 =
+    maPlaintextSupportState?.apiBase === apiBase && maPlaintextSupportState.supports === true;
 
   // Derived — avoids setState-on-prop-change for the resolved flag. Cache / poll / optimistic
   // save (which writes the same cache key) all count as resolved for MA UI.
@@ -356,26 +468,32 @@ export function useDashboardData(apiBase: string) {
   useEffect(() => {
     const data = settingsPoll.data;
     if (!data) return;
-    if (data.settings !== undefined) setSettings(data.settings);
+    if (data.settings !== undefined) {
+      dispatchSettings({ type: "polled", settings: data.settings });
+    }
     // Latest-wins: only seed from settings when no newer dedicated probe has committed
     // while this settings poll was in flight. Always merge against the live ref.
     if (
       data.startupHealthSeed !== undefined
       && data.startupHealthGeneration === startupHealthGenerationRef.current
     ) {
-      const merged = seedStartupHealthFromSettings(startupHealthRef.current, data.startupHealthSeed);
+      const previous = startupHealthRef.current;
+      const merged = seedStartupHealthFromSettings(previous, data.startupHealthSeed, startupProbeAuthoritativeRef.current);
       setStartupHealth(merged);
       startupHealthRef.current = merged;
-      if (merged) writeSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`, merged);
-    }
-    if (data.settings !== undefined) {
-      const prev = readSessionListCache<CachedControls>(controlsCacheKey(apiBase)) ?? {};
-      writeSessionListCache(controlsCacheKey(apiBase), {
-        ...prev,
-        settings: data.settings,
-      });
+      if (data.startupHealthSeed && !startupProbeAuthoritativeRef.current && (!data.startupHealthSeed.diagnosticStale || data.startupHealthSeed.routingKind === "opencodex-local")) startupDesktopRef.current = startupDesktopContext(data.startupHealthSeed);
+      if (merged && merged !== "at-risk" && merged !== "error" && !data.startupHealthSeed?.diagnosticStale) writeSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`, { status: merged, desktopManaged: startupDesktopRef.current });
+      else if (merged === "at-risk" || merged === "error") clearSessionListCache(`${STARTUP_CACHE_PREFIX}${apiBase}`);
     }
   }, [settingsPoll.data, apiBase]);
+
+  // Cache the merged UI state, including preference saves and successful applies.
+  // Raw GET settings cannot replace the local application receipt on a revisit.
+  useEffect(() => {
+    if (!settings) return;
+    const prev = readSessionListCache<CachedControls>(controlsCacheKey(apiBase)) ?? {};
+    writeSessionListCache(controlsCacheKey(apiBase), { ...prev, settings });
+  }, [settings, apiBase]);
 
   useEffect(() => {
     if (usagePoll.data !== undefined) {
@@ -393,6 +511,7 @@ export function useDashboardData(apiBase: string) {
     setModelsLoading(modelsPoll.loading);
   }, [modelsPoll.data, modelsPoll.loading]);
   /* eslint-enable react-hooks/set-state-in-effect */
+  /* oxlint-enable react/react-compiler */
 
   useEffect(() => () => {
     settingsRequestEpochRef.current += 1;
@@ -412,7 +531,9 @@ export function useDashboardData(apiBase: string) {
           if (statusData.job.status === "failed") return { job: statusData.job, reconnecting: false as const };
           if (targetVersion) {
             try {
-              const healthRes = await fetch(`${apiBase}/healthz`, { cache: "no-store", signal });
+              // The management health route answers on every dashboard ingress; a hub's management
+              // ingress denies /healthz (#8506). A 401 after the restart is renewed by api.ts.
+              const healthRes = await fetch(`${apiBase}/api/system/health`, { cache: "no-store", signal });
               const healthData = await requireJson<HealthData>(healthRes);
               if (healthData.version === targetVersion) {
                 return { job: statusData.job, reconnecting: false as const, reload: true as const };
@@ -437,7 +558,7 @@ export function useDashboardData(apiBase: string) {
     },
   );
 
-  /* eslint-disable react-hooks/set-state-in-effect -- mirror update-job client-resource snapshot into local job UI state */
+  /* oxlint-disable react/react-compiler -- mirror update poll snapshot into mutable dashboard UI state */
   useEffect(() => {
     const data = updatePoll.data;
     if (!data) return;
@@ -445,7 +566,7 @@ export function useDashboardData(apiBase: string) {
     setReconnecting(data.reconnecting);
     if ("reload" in data && data.reload) window.location.reload();
   }, [updatePoll.data]);
-  /* eslint-enable react-hooks/set-state-in-effect */
+  /* oxlint-enable react/react-compiler */
 
   const grouped = useMemo(() => groupDashboardModels(models), [models]);
   const filteredGroups = useMemo(() => {
@@ -459,14 +580,17 @@ export function useDashboardData(apiBase: string) {
     return out;
   }, [grouped, modelQuery]);
   const sidecarModels = useMemo(() => {
-    const opts = sidecarModelOptions(models);
-    for (const id of [sidecar?.webSearch.model, sidecar?.vision.model]) {
-      if (id && !opts.some(option => option.value === id)) {
-        opts.unshift({ value: id, label: id });
-      }
-    }
-    return opts;
-  }, [models, sidecar]);
+    // Server-computed runnable set when present (#2188); legacy union otherwise.
+    // The shared SidecarSetting type admits vision's "routed", which the
+    // web-search picker cannot carry — narrow it away for this card.
+    const webBackend = sidecar?.webSearch?.backend;
+    return webSearchModelOptionsForPicker(
+      sidecar?.webSearchModels,
+      models,
+      sidecar?.webSearch?.model,
+      webBackend === "routed" ? undefined : webBackend,
+    );
+  }, [models, sidecar?.webSearchModels, sidecar?.webSearch]);
   const visionModels = useMemo(
     () => visionModelOptions(sidecar?.visionModels, models, sidecar?.vision?.model, sidecar?.vision?.backend),
     [sidecar?.visionModels, models, sidecar?.vision],
@@ -474,11 +598,13 @@ export function useDashboardData(apiBase: string) {
 
   const saveSidecar = async (patch: SidecarPatch) => {
     if (!sidecar || sidecarSaving) return;
+    patch = sidecarPatchForSave(sidecar, patch);
     const previous = sidecar;
     const next = {
       webSearch: mergeSidecarSetting(sidecar.webSearch, patch.webSearch),
       vision: mergeSidecarSetting(sidecar.vision, patch.vision),
       ...(sidecar.visionModels ? { visionModels: sidecar.visionModels } : {}),
+      ...(sidecar.webSearchModels ? { webSearchModels: sidecar.webSearchModels } : {}),
     };
     setSidecarSaving(true);
     setSidecar(next);
@@ -489,10 +615,16 @@ export function useDashboardData(apiBase: string) {
         body: JSON.stringify(patch),
       });
       const data = await requireJson<SidecarData>(res, "save failed");
+      // The Codex-side write is a separate outcome from the stored switch: it can be refused
+      // while the setting is saved, and the card has to say so instead of implying it happened.
+      // A save that did not move this switch answers `not_requested` about a file it never
+      // touched, so it must not clear an earlier failure.
+      setSidecarCodexApply(previousReport => nextSidecarCodexApply(previousReport, data.codexWebSearch));
       setSidecar({
         webSearch: data.webSearch,
         vision: data.vision,
         ...(data.visionModels ? { visionModels: data.visionModels } : {}),
+        ...(data.webSearchModels ? { webSearchModels: data.webSearchModels } : {}),
       });
       const prev = readSessionListCache<CachedControls>(controlsCacheKey(apiBase)) ?? {};
       writeSessionListCache(controlsCacheKey(apiBase), {
@@ -501,10 +633,13 @@ export function useDashboardData(apiBase: string) {
           webSearch: data.webSearch,
           vision: data.vision,
           ...(data.visionModels ? { visionModels: data.visionModels } : {}),
+          ...(data.webSearchModels ? { webSearchModels: data.webSearchModels } : {}),
         },
       });
     } catch {
       setSidecar(previous);
+      // The request failed before any answer existed, so it says nothing about the Codex file:
+      // an outstanding report stays until a write that ran or a successful sync settles it.
     } finally {
       setSidecarSaving(false);
     }
@@ -515,6 +650,7 @@ export function useDashboardData(apiBase: string) {
     const previous = shadowCall;
     const updated = { ...shadowCall, ...patch };
     setShadowCallSaving(true);
+    setShadowCallError(null);
     shadowCallMutationInFlightRef.current = true;
     setShadowCall(updated);
     try {
@@ -523,32 +659,130 @@ export function useDashboardData(apiBase: string) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      if (!res.ok) throw new Error("shadow-call save failed");
+      if (!res.ok) {
+        setShadowCall(previous);
+        const body = await res.json().catch(() => null) as { code?: unknown } | null;
+        setShadowCallError(t(shadowCallSaveErrorKey(body?.code)));
+        return;
+      }
       shadowCallMutationEpochRef.current += 1;
     } catch {
       setShadowCall(previous);
+      setShadowCallError(t("models.networkError"));
     } finally {
       shadowCallMutationInFlightRef.current = false;
       setShadowCallSaving(false);
     }
   }
 
-  const switchMaMode = async (mode: "v1" | "default" | "v2") => {
-    if (maBusy || maMode === mode) return;
+  const writeMaMode = async (
+    mode: MaMode,
+    acknowledgeAdvisory = false,
+    acknowledgePlaintext = false,
+  ) => {
     setMaBusy(true);
+    setMaError(null);
+    try {
+      const payload: {
+        multiAgentMode: MaMode;
+        multiAgentSurfaceAdvisoryAcknowledged?: true;
+        plaintextAgentMessagesAcknowledged?: true;
+      } = { multiAgentMode: mode };
+      // One request, so the recommended answer cannot leave the notice raised on a mode it applied.
+      if (acknowledgeAdvisory) payload.multiAgentSurfaceAdvisoryAcknowledged = true;
+      // 'v2-plaintext' is rejected without the dedicated consent; the checkbox in
+      // PlaintextV2ConsentModal is what proved it before this write ran.
+      if (acknowledgePlaintext) payload.plaintextAgentMessagesAcknowledged = true;
+      const r = await fetch(`${apiBase}/api/v2`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (r.ok) {
+        if (mode === "v2-plaintext") {
+          // Claim the mode only when the receipt proves it landed: the catalog pin is
+          // V2 while the global override must stay OFF. A 200 without those fields
+          // means an older or replaced proxy answered — keep the stored selection.
+          let confirmed = false;
+          try { confirmed = confirmsPlaintextV2Mode(await r.json()); } catch { /* unreadable receipt */ }
+          if (!confirmed) { setMaError(t("models.saveFailed")); return; }
+          // A confirmed write proves this apiBase supports the mode until the next poll.
+          setMaPlaintextSupportState({ supports: true, apiBase });
+        }
+        setMaMode(mode);
+        if (acknowledgeAdvisory) setMaAdvisoryAnsweredFor(apiBase);
+        writeSessionListCache(`${MA_MODE_CACHE_PREFIX}${apiBase}`, mode);
+      } else {
+        let message = t("dash.maSwitchFailed", { status: String(r.status) });
+        try {
+          const body = await r.json() as { error?: string; message?: string };
+          message = (typeof body.error === "string" && body.error) || (typeof body.message === "string" && body.message) || message;
+        } catch { /* non-JSON error body */ }
+        setMaError(message);
+      }
+    } catch (e) {
+      setMaError(e instanceof Error ? e.message : t("dash.maNetworkError"));
+    }
+    finally { setMaBusy(false); }
+  };
+
+  const switchMaMode = async (mode: MaMode) => {
+    if (maBusy || maMode === mode) return;
+    // v1 applies immediately: confirming a move toward the safe default would be noise. base
+    // and v2 both put ChatGPT-native parents on the surface whose task a routed child cannot
+    // read, so they wait for an answer; 'v2-plaintext' waits for its dedicated consent modal.
+    if (mode !== "v1") { setPendingMaModeState({ mode, apiBase }); return; }
+    await writeMaMode("v1");
+  };
+
+  /** Answer the advisory without moving the mode. Failure just means it asks again. */
+  const acknowledgeMaAdvisory = async () => {
+    // Answered for this page load either way: the operator did answer. If the write did not
+    // land the runtime raises the notice again next load, so a failure costs one more prompt
+    // rather than a lost setting — but say so instead of swallowing it.
+    setMaAdvisoryAnsweredFor(apiBase);
     try {
       const r = await fetch(`${apiBase}/api/v2`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ multiAgentMode: mode }),
+        body: JSON.stringify({ multiAgentSurfaceAdvisoryAcknowledged: true }),
       });
-      if (r.ok) {
-        setMaMode(mode);
-        writeSessionListCache(`${MA_MODE_CACHE_PREFIX}${apiBase}`, mode);
-      }
-    } catch { /* ignore */ }
-    finally { setMaBusy(false); }
+      if (!r.ok) setMaError(t("dash.maSwitchFailed", { status: String(r.status) }));
+    } catch (e) {
+      setMaError(e instanceof Error ? e.message : t("dash.maNetworkError"));
+    }
   };
+
+  /** The ghost button: apply the mode that was selected, or keep the stored one. */
+  const keepMaMode = async () => {
+    const pending = pendingMaMode;
+    setPendingMaModeState(null);
+    // 'v2-plaintext' writes with its dedicated acknowledgement in a single PUT — the mode
+    // itself records the consent, and the runtime rejects the write without the field.
+    if (pending === "v2-plaintext") { await writeMaMode(pending, false, true); return; }
+    // A selection answers the advisory too. Without that, continuing to base or v2 leaves the
+    // notice raised and the next poll asks the same question the operator just answered.
+    // Unconditionally, not gated on the poll's current `required`: that projection goes false
+    // while the mode is v1 without the version having been stored, so a later confirmed base or
+    // v2 would skip the acknowledgement and be asked all over again.
+    if (pending) { await writeMaMode(pending, true); return; }
+    await acknowledgeMaAdvisory();
+  };
+
+  /** The primary button: v1, and the advisory answered in the same request when it is raised. */
+  const chooseMaV1 = async () => {
+    setPendingMaModeState(null);
+    if (maMode === "v1") { await acknowledgeMaAdvisory(); return; }
+    await writeMaMode("v1", true);
+  };
+
+  /** Escape or backdrop: abandon a selection, or leave the advisory unanswered for next load. */
+  const dismissMaSurfaceDialog = () => {
+    if (pendingMaMode) { setPendingMaModeState(null); return; }
+    setMaAdvisoryAnsweredFor(apiBase);
+  };
+
+  const maAdvisoryOpen = !pendingMaMode && !maAdvisoryAnswered && maAdvisory?.required === true;
 
   const saveInjection = async (patch: {
     multiAgentGuidanceEnabled?: boolean;
@@ -585,29 +819,33 @@ export function useDashboardData(apiBase: string) {
     finally { setInjectionSaving(false); }
   };
 
-  const toggleCodexAutoStart = async () => {
-    if (!settings || settingsSaving) return;
-    const next = !settings.codexAutoStart;
-    setSettingsSaving(true);
+  const toggleCodexSetting = async (key: CodexPreference) => {
+    if (!settings || settingsSaving || syncing) return;
+    const next = !(settings[key] ?? (key === "codexAutoStart"));
     settingsMutationInFlightRef.current = true;
-    setSettings({ ...settings, codexAutoStart: next });
+    dispatchSettings({ type: "save-started", key, value: next });
     try {
       const res = await fetch(`${apiBase}/api/settings`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ codexAutoStart: next }),
+        body: JSON.stringify({ [key]: next }),
       });
-      const data = await requireJson<{ codexAutoStart: boolean; startupHealth?: SettingsData["startupHealth"] }>(res, "save failed");
+      const data = await requireJson<SettingsData>(res, "save failed");
       settingsMutationEpochRef.current += 1;
-      setSettings(prev => prev ? { ...prev, codexAutoStart: data.codexAutoStart, startupHealth: data.startupHealth ?? prev.startupHealth } : prev);
+      dispatchSettings({ type: "save-succeeded", key, settings: data });
+      if (key === "codexDesktopAuthless" || key === "codexClientCompaction") await runSync();
     } catch {
-      setSettings(prev => prev ? { ...prev, codexAutoStart: !next } : prev);
+      dispatchSettings({ type: "save-failed" });
       setError(true);
     } finally {
       settingsMutationInFlightRef.current = false;
-      setSettingsSaving(false);
+      dispatchSettings({ type: "save-finished" });
     }
   };
+
+  const toggleCodexAutoStart = () => toggleCodexSetting("codexAutoStart");
+  const toggleCodexDesktopAuthless = () => toggleCodexSetting("codexDesktopAuthless");
+  const toggleCodexClientCompaction = () => toggleCodexSetting("codexClientCompaction");
 
   // Clears the sync result/error in this hook. The dashboard toast owns its own dismissal
   // timer but must publish the dismissal here: syncResult/syncError live above the dashboard
@@ -627,6 +865,12 @@ export function useDashboardData(apiBase: string) {
       const res = await fetch(`${apiBase}/api/sync`, { method: "POST" });
       const data = await requireJson<SyncResult & { projectConfigGrouped?: ProjectCodexConfigGroup[] }>(res, "sync failed");
       setSyncResult(data);
+      if (data.ok && data.status === "applied") {
+        dispatchSettings({ type: "applied" });
+        // A successful sync rewrites the Codex config from the stored settings, which is exactly
+        // the write the sidecar card was still warning about.
+        setSidecarCodexApply(undefined);
+      }
       if (data.projectConfigGrouped) setProjectConfigWarnings(data.projectConfigGrouped);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : String(err));
@@ -685,6 +929,7 @@ export function useDashboardData(apiBase: string) {
   };
 
   const openUpdateDialog = () => {
+    if (openDesktopUpdatePage()) return;
     const channel = defaultUpdateChannel(health?.version);
     setUpdateChannel(channel);
     setUpdateRestart(true);
@@ -754,19 +999,25 @@ export function useDashboardData(apiBase: string) {
     health, startupHealth, providers, models, settings, sidecar, shadowCall, usage30d,
     usageLoading: usagePoll.loading && !usage30d,
     healthLoading: overviewPoll.loading && !health,
-    sidecarSaving, shadowCallSaving, modelsLoading, settingsSaving, syncing,
-    maMode, maModeResolved, maBusy, setMaHelpOpen, maHelpOpen,
-    effortCapHelpOpen, setEffortCapHelpOpen, shadowCallHelpOpen, setShadowCallHelpOpen,
+    sidecarSaving, shadowCallSaving, shadowCallError, modelsLoading, settingsSaving, syncing,
+maMode, maModeResolved, maBusy, setMaHelpOpen, maHelpOpen,
+   maError,
+    maSupportsPlaintextV2,
+    maAdvisory, maAdvisoryOpen, pendingMaMode, keepMaMode, chooseMaV1, dismissMaSurfaceDialog,
+   effortCapHelpOpen, setEffortCapHelpOpen, shadowCallHelpOpen, setShadowCallHelpOpen,
     injectionModel, injectionEffort, injectionEfforts, injectionAvailable, injectionSaving,
     multiAgentGuidanceEnabled, syncCodexSubagentDefaults, saveInjection,
     effortCap, subagentEffortCap, effortCapSaving, setEffortCap, setSubagentEffortCap, setEffortCapSaving,
     syncResult, syncError, projectConfigWarnings,
     updateOpen, updateChannel, setUpdateRestart, updateRestart, updateLoading,
-    updateCheck, updateError, updateJob, reconnecting, error,
+    updateCheck, updateError, updateJob, reconnecting, error: error || overviewSurface.showError,
+    connectionFailure: overviewPoll.data?.failure ?? (overviewSurface.showError ? "unavailable" : undefined), refreshDashboard: overviewPoll.refresh,
     effortCapHelpTriggerRef, updateTriggerRef, maHelpTriggerRef, shadowCallHelpTriggerRef,
     effortCapHelpDialogRef, updateDialogRef, maHelpDialogRef, shadowCallHelpDialogRef,
     filteredGroups, sidecarModels, visionModels,
-    saveSidecar, saveShadowCall, switchMaMode, toggleCodexAutoStart, runSync, clearSyncFeedback,
+    sidecarCodexApply,
+    saveSidecar, saveShadowCall, switchMaMode, toggleCodexAutoStart, toggleCodexDesktopAuthless,
+    toggleCodexClientCompaction, runSync, clearSyncFeedback,
     fetchUpdateCheck, closeUpdateDialog, openUpdateDialog, changeUpdateChannel, runUpdate,
   };
 }

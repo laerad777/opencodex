@@ -8,12 +8,19 @@ import { pinnedHttpGet, type PinnedAddress } from "../lib/pinned-http";
 
 export type { PinnedAddress } from "../lib/pinned-http";
 
-const MAX_DECODED_BYTES_PER_IMAGE = 50 * 1024 * 1024;
+export const MAX_DECODED_BYTES_PER_IMAGE = 50 * 1024 * 1024;
 const MAX_DECODED_BYTES_PER_RESPONSE = 100 * 1024 * 1024;
 /** Hard cap for remote image downloads (also enforced inside pinnedHttpsGet). */
 export const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 /** Idle timeout for pinned HTTPS connect/headers/body when no AbortSignal is provided. */
 export const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+/**
+ * Connect deadline for pinned HTTPS downloads: a TCP/TLS setup that never
+ * completes fails with connect_timeout after 10 s instead of holding the
+ * download until the 60 s first-byte timer fires. Callers can still override
+ * per call.
+ */
+export const DOWNLOAD_CONNECT_TIMEOUT_MS = 10_000;
 
 /**
  * Upper bound on the raw base64 string length before it is decoded. Base64
@@ -271,6 +278,7 @@ export function pinnedHttpsGet(
   options?: {
     maxBytes?: number;
     idleTimeoutMs?: number;
+    connectTimeoutMs?: number;
     rejectUnauthorized?: boolean;
   },
 ): Promise<Response> {
@@ -280,9 +288,11 @@ export function pinnedHttpsGet(
   }
   const maxBytes = options?.maxBytes ?? MAX_DOWNLOAD_BYTES;
   const idleTimeoutMs = options?.idleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
+  const connectTimeoutMs = options?.connectTimeoutMs ?? DOWNLOAD_CONNECT_TIMEOUT_MS;
   return pinnedHttpGet(url, pinned, signal, {
     maxBytes,
     idleTimeoutMs,
+    connectTimeoutMs,
     rejectUnauthorized: options?.rejectUnauthorized,
     context: "image download",
   }).then(response => {
@@ -293,6 +303,73 @@ export function pinnedHttpsGet(
 
 function pickPinnedAddress(addresses: PinnedAddress[]): PinnedAddress {
   return addresses.find(a => a.family === 4) ?? addresses[0]!;
+}
+
+/**
+ * HTTPS-only destination check, public-address resolution, and pinned connect.
+ * Callers own the !ok / 3xx policy so image vs video error text can stay distinct.
+ */
+async function connectPublicHttps(
+  url: string,
+  options: {
+    context: string;
+    signal?: AbortSignal;
+    pinnedDownload?: PinnedDownloadFn;
+    maxBytes?: number;
+  },
+): Promise<Response> {
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(url); } catch { throw new Error(`${options.context} URL is not valid`); }
+  if (parsedUrl.protocol !== "https:") {
+    throw new Error(`${options.context} URL must use HTTPS, got ${parsedUrl.protocol}`);
+  }
+  const assessment = assessUrlDestination(url);
+  if (assessment && assessment.kind !== "public" && assessment.kind !== "hostname") {
+    throw new Error(`${options.context} URL targets ${assessment.detail}`);
+  }
+  const resolved = await resolvePublicAddresses(url, options.context);
+  const pinned = pickPinnedAddress(resolved.addresses);
+  const download = options.pinnedDownload ?? ((resource, peer, signal) =>
+    pinnedHttpGet(resource, peer, signal, {
+      // `maxBytes` is optional in pinnedHttpGet, so forwarding undefined removes the
+      // cap entirely instead of inheriting a default. Keep the 50 MiB ceiling when a
+      // caller omits a limit, and honour an explicit tighter one.
+      maxBytes: options.maxBytes ?? MAX_DOWNLOAD_BYTES,
+      // Bound the TCP/TLS setup phase on its own: without this, a peer that never
+      // completes the handshake holds the download until the 60 s first-byte timer
+      // fires. Covers image and video downloads (both go through here).
+      connectTimeoutMs: DOWNLOAD_CONNECT_TIMEOUT_MS,
+      context: `${options.context} download`,
+    }));
+  return download(url, pinned, options.signal);
+}
+
+/**
+ * Fetch a provider-returned image URL after destination-policy + pinned HTTPS.
+ * Redirects are not followed: the default pinned GET returns the status, and this
+ * helper rejects every non-2xx including 3xx. Throws a message that names the
+ * class of failure (scheme / destination kind / download) without reflecting the
+ * target URL.
+ */
+export async function fetchPublicHttpsImage(
+  url: string,
+  options?: {
+    signal?: AbortSignal;
+    pinnedDownload?: PinnedDownloadFn;
+    maxBytes?: number;
+  },
+): Promise<Response> {
+  const resp = await connectPublicHttps(url, {
+    context: "image",
+    signal: options?.signal,
+    pinnedDownload: options?.pinnedDownload,
+    maxBytes: options?.maxBytes,
+  });
+  if (!resp.ok || (resp.status >= 300 && resp.status < 400)) {
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
+    throw new Error("image download failed");
+  }
+  return resp;
 }
 
 export async function downloadImageToArtifact(
@@ -307,30 +384,11 @@ export async function downloadImageToArtifact(
     return materializeInlineImage(m[2], budget);
   }
 
-  // SSRF protection: validate the provider-returned URL before fetching.
-  // Require HTTPS strictly — plain HTTP and all other schemes (ftp, file, …) are rejected.
-  // Resolve DNS once, then pin that public address for the HTTPS connect (SNI/Host keep
-  // the original hostname) so a rebinding answer cannot retarget the TCP peer.
-  let parsedUrl: URL;
-  try { parsedUrl = new URL(url); } catch { throw new Error("image URL is not valid"); }
-  if (parsedUrl.protocol !== "https:") {
-    throw new Error(`image URL must use HTTPS, got ${parsedUrl.protocol}`);
-  }
-  // Reject literal private/loopback/link-local/metadata addresses.
-  const assessment = assessUrlDestination(url);
-  if (assessment && assessment.kind !== "public" && assessment.kind !== "hostname") {
-    throw new Error(`image URL targets ${assessment.detail}`);
-  }
-  const resolved = await resolvePublicAddresses(url);
-  const pinned = pickPinnedAddress(resolved.addresses);
-  const download = options?.pinnedDownload ?? pinnedHttpsGet;
-  const resp = await download(url, pinned, signal);
-  if (!resp.ok) {
-    // Custom `pinnedDownload` seams may still return a failed Response with a
-    // live body; cancel it so unread error payloads cannot keep the socket warm.
-    try { await resp.body?.cancel(); } catch { /* ignore */ }
-    throw new Error("image download failed: " + resp.status);
-  }
+  const resp = await fetchPublicHttpsImage(url, {
+    signal,
+    pinnedDownload: options?.pinnedDownload,
+    maxBytes: MAX_DOWNLOAD_BYTES,
+  });
 
   // Stream the body with a hard byte cap so a missing/lying Content-Length or a
   // compromised CDN URL cannot exhaust memory before the size check runs.
@@ -433,24 +491,25 @@ export async function downloadVideoToArtifact(
     return dest;
   }
 
-  // SSRF protection: same validation as downloadImageToArtifact
-  let parsedUrl: URL;
-  try { parsedUrl = new URL(url); } catch { throw new Error("video URL is not valid"); }
-  if (parsedUrl.protocol !== "https:") {
-    throw new Error(`video URL must use HTTPS, got ${parsedUrl.protocol}`);
-  }
-  const assessment = assessUrlDestination(url);
-  if (assessment && assessment.kind !== "public" && assessment.kind !== "hostname") {
-    throw new Error(`video URL targets ${assessment.detail}`);
-  }
-  const resolved = await resolvePublicAddresses(url, "video");
-  const pinned = pickPinnedAddress(resolved.addresses);
-  const resp = await pinnedHttpsGet(url, pinned, signal, { maxBytes: MAX_VIDEO_DOWNLOAD_BYTES });
+  const resp = await connectPublicHttps(url, {
+    context: "video",
+    signal,
+    maxBytes: MAX_VIDEO_DOWNLOAD_BYTES,
+  });
   if (!resp.ok) {
     try { await resp.body?.cancel(); } catch { /* ignore */ }
     throw new Error("video download failed: " + resp.status);
   }
+  return writeVideoResponseToArtifact(resp, budget);
+}
 
+/**
+ * Stream a successful video response body to a new artifact file under the same 200 MiB cap and
+ * per-turn budget as {@link downloadVideoToArtifact}, sniffing MP4/WebM from the first bytes. The
+ * caller owns the request that produced `resp` (its destination, credential and status check);
+ * this only decides what reaches disk.
+ */
+export async function writeVideoResponseToArtifact(resp: Response, budget?: VideoBudget): Promise<string> {
   const dir = getArtifactsDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
 

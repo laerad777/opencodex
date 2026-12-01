@@ -40,14 +40,52 @@ account before the request is forwarded upstream. The rule is intentionally spli
 - **Quota and failure signals feed routing.** The dashboard can force a quota refresh with
   `GET /api/codex-auth/accounts?refresh=1`; successful upstream responses capture quota headers,
   429 puts an account in cooldown, and 401/403 marks it for reauthentication.
+- **Idle rolling windows can be activated on time.** Under **Advanced settings**, one default-off
+  automatic activation control switches the supported 5-hour and weekly windows for all current
+  main and added accounts together. Mixed settings are shown explicitly; enabling applies only
+  to reported windows, and disabling also clears stale enabled windows. Changes use individual
+  settings writes: a partial failure is shown after reading back the saved state, and **Retry**
+  completes the original enable or disable action. Newly added accounts are not opted in automatically.
+  In Pool mode, at reset, opencodex reuses
+  its minimal non-stored account warmup request through the exact account whose window is due,
+  coalesces simultaneous windows into one request, and durably persists both reset timestamps to
+  prevent duplicate work after restarts. Paused accounts and accounts
+  requiring reauthentication are skipped. Activation captures successful response quota headers;
+  known reset times are checked locally each minute without periodic quota queries, even when
+  the cached usage is old or the proxy restarts. Only missing reset times need a metadata query
+  after the five-minute freshness guard. Unresolved discovery and failed activations retry after
+  5, 10, 20, 40, then at most every 60 minutes; these retry delays reset on proxy restart.
+  Successful response headers seed the next window without an extra query when available.
+  Dashboard refreshes and optional reset-notification polling remain independent.
+  Observed reset boundaries are retained across restarts
+  until completed, so a moving idle-window timestamp cannot erase a pending activation.
+  Metadata refresh uses the existing bounded authentication recovery; an inference 401 marks
+  the rejected credential for reauthentication instead of repeatedly spending retries on it.
+  Failures log only an opaque account label and a status-only reason.
+  This is separate from reset-window routing: routing chooses an account for incoming work, while
+  activation sends one request to a specific opted-in account only after its own reset is due.
+
+**Quota-query pacing:** Main-account hard-lock recovery waits for the known blocking reset,
+then queries to confirm recovery; time alone never unlocks the account. Without a future reset,
+background recovery uses capped 5/10/20/40/60-minute backoff while the account remains blocked. In Pool mode, ordinary main/pool usage queries
+share failure backoff (5, 10, 20, 40, then 60 minutes) for transport failures, non-auth HTTP failures, and unusable 200 bodies,
+including forced refreshes; `Retry-After` can extend that wait. Existing 401/403 authentication
+handling remains unchanged. Only usable usage clears backoff; concurrent same-key queries share the
+settled result of one read. Replaced credentials have separate
+retry state, and stale snapshots are never marked fresh. These delays are process-local; main forced refreshes outside Pool mode retain their independent behavior.
+
+**Downgrade note:** Before running an older version, remove only `nextFiveHourResetAt` and
+`nextWeeklyResetAt` from automatic activation settings. Older strict readers reject these new
+fields and can disable the entire activation settings block.
 
 ## Sub-agent model selection
 
-On a fresh install, `subagentModels` features `gpt-5.5`, the GPT-5.6 Sol/Terra/Luna trio, and
-`gpt-5.4-mini` in Codex's sub-agent picker. The dashboard can reorder or replace up to five entries
-with native or routed models. For v1 collaboration requests, optional `injectionModel` and
-`injectionEffort` settings add developer guidance that tells `spawn_agent` which model and reasoning
-effort to use; v2 requests keep Codex's native multi-agent guidance.
+On a fresh install, `subagentModels` features `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6-luna`
+in Codex's sub-agent picker. The dashboard can reorder or replace up to five entries with
+native or routed models. Optional `injectionModel` and `injectionEffort` settings describe
+preferred subagent choices in proxy-authored guidance; they are advisory unless native-default
+sync is enabled. See [Agent configuration](/reference/configuration/agents/) for the v1/v2
+guidance rules and native-default sync.
 
 ## The lifecycle
 
@@ -61,9 +99,10 @@ effort to use; v2 requests keep Codex's native multi-agent guidance.
    base64 text.
 
 2. **Route** — `router.ts` maps the requested model id to a configured provider using a fixed
-   precedence: explicit `provider/model` → a provider's `defaultModel` → built-in prefix patterns
-   (`claude-`, `gpt-`, `o1-`/`o3-`/`o4-`, `llama-`/`mixtral-`/`gemma-`) → a provider's `models[]` →
-   the `defaultProvider` fallback. See [Model Routing](/guides/model-routing/).
+   precedence: configured routing policy → exact Codex account selector → configured combo id or alias → explicit
+   `provider/model` → bare native OpenAI-family id (`gpt-`, `o1-`/`o3-`/`o4-`) → a provider's
+   `defaultModel` → built-in prefixes (`claude-`, `llama-`/`mixtral-`/`gemma-`) → a provider's
+   `models[]` → the `defaultProvider` fallback. See [Model Routing](/guides/model-routing/).
 
 3. **Authenticate** — for an `oauth` provider, opencodex swaps in a fresh, auto-refreshed access
    token as the bearer key, so the existing adapters authenticate unchanged. For ChatGPT/Codex pool

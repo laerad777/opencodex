@@ -5,6 +5,10 @@
   max-width: 1440px;
 }
 
+.main-inner:has(.pws-detail--oauth-accounts) {
+  max-width: 1600px;
+}
+
 .pws-shell-container {
   container-name: provider-workspace;
   container-type: inline-size;
@@ -605,7 +609,7 @@
 /* Overview 2-column layout (Phase 030) */
 .pws-overview-layout {
   display: grid;
-  grid-template-columns: 1fr 280px;
+  grid-template-columns: minmax(0, 1fr) 280px;
   gap: 24px;
   align-items: start;
 }
@@ -618,6 +622,7 @@
 }
 
 .pws-overview-sidebar {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -678,11 +683,82 @@
 }
 
 /* Notes section */
+/* One sponsor card per sponsor preset; every brand shares this layout, so only copy differs. */
+.pws-sponsor {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 20px 32px;
+  margin-bottom: 28px;
+  padding: 22px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--accent-soft), transparent 55%), var(--surface);
+}
+
+.pws-sponsor-copy { flex: 1 1 320px; min-width: 0; }
+.pws-sponsor-byline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.pws-sponsor-badge {
+  padding: 2px 7px;
+  border-radius: var(--radius-2xs);
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 500;
+}
+.pws-sponsor h3 {
+  margin: 0 0 6px;
+  font-size: 1.08rem;
+  font-weight: 600;
+  line-height: 1.45;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+.pws-sponsor p {
+  margin: 0;
+  max-width: 64ch;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.65;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+.pws-sponsor-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.pws-sponsor-actions a { justify-content: center; gap: 8px; min-height: 36px; white-space: nowrap; }
+.pws-sponsor-console {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.8rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pws-sponsor a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+@container provider-workspace (max-width: 600px) {
+  .pws-sponsor { padding: 18px; gap: 16px; }
+  .pws-sponsor-actions { align-items: flex-start; }
+  .pws-sponsor-actions a { min-height: 44px; }
+}
+
 .pws-notes-section {
   min-width: 0;
 }
 
 .pws-notes-display {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
   display: block;
   width: 100%;
   text-align: left;
@@ -740,6 +816,10 @@
   max-width: 960px;
 }
 
+.pws-detail--oauth-accounts {
+  max-width: 1280px;
+}
+
 .pws-detail-icon {
   width: 32px;
   height: 32px;
@@ -779,6 +859,8 @@
 }
 
 .pws-detail-tab {
+  flex-shrink: 0;
+  white-space: nowrap;
   appearance: none;
   background: none;
   border: none;
@@ -988,6 +1070,12 @@
   flex-shrink: 0;
 }
 
+/* Turned off for Codex: same muted strike-through the Models catalog uses for an off row. */
+.pws-model-chip--off .pws-model-id {
+  color: var(--faint);
+  text-decoration: line-through;
+}
+
 .pws-inline-error {
   display: flex;
   align-items: center;
@@ -1000,6 +1088,23 @@
   margin-top: 32px;
   padding-top: 24px;
   border-top: 1px solid color-mix(in oklab, var(--border) 45%, transparent);
+}
+
+/* Section title on the left, operator refresh control on the right. Wraps rather than
+   truncating: the status text is a full sentence in several locales. */
+.pws-usage-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pws-quota-refresh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .pws-usage-metrics {
@@ -1047,6 +1152,7 @@
 .pws-model-table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .pws-model-table .mono { font-family: var(--font-mono, monospace); font-size: 0.78rem; }
 .pws-model-row:hover { background: var(--bg-subtle, rgba(128,128,128,0.05)); }
+.pws-model-attribution { font-family: var(--font-sans, sans-serif); font-size: 0.75rem; white-space: normal; word-break: keep-all; }
 .pws-share-bar { height: 6px; background: var(--border-faint, rgba(128,128,128,0.15)); border-radius: 3px; min-width: 60px; }
 .pws-share-bar-fill { height: 100%; background: var(--green, #22c55e); border-radius: 3px; }
 .pws-model-detail { background: var(--bg-subtle, rgba(128,128,128,0.05)); }

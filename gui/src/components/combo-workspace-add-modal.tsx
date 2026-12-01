@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ComboItem,
+  type ProviderQuotaStates,
+  comboQuotaState,
   comboPublicModelId,
   emptyDraft,
   intersectComboEfforts,
@@ -10,41 +12,68 @@ import { IconX } from "../icons";
 import { useT } from "../i18n/shared";
 import { Notice } from "../ui";
 import type { ModelOption, ProviderOption } from "./combo-workspace-types";
-import { EffortSelect, StrategySeg, TargetEditor } from "./combo-workspace-controls";
-import { clampedNumberInput } from "./combo-workspace-utils";
+import { ComboCapabilities, EffortSelect } from "./combo-workspace-controls";
+import { ComboRoutingEditor } from "./combo-workspace-fallback";
+import { ComboJevDecisionSection } from "./combo-workspace-jev-decision";
+import { clampedNumberInput, comboDraftErrorText } from "./combo-workspace-utils";
+import type { JevDecisionRow } from "../jev-decision-service";
+
+/** Stable default so an omitted combo list does not change identity every render. */
+const NO_COMBOS: readonly ComboItem[] = [];
 
 export function AddComboModal({
+  apiBase,
+  routingRevision,
+  combos = NO_COMBOS,
   existingIds,
   existingAliases,
   providerMap,
+  providerQuotaStates,
   providers,
   models,
+  capabilityModels = models,
+  initialDraft,
   onClose,
   onSubmit,
 }: {
+  apiBase?: string;
+  routingRevision?: string;
+  /** Existing combos; a JEV decision model may not name the new combo or any JEV combo. */
+  combos?: readonly ComboItem[];
   existingIds: string[];
   existingAliases: string[];
-  providerMap: Readonly<Record<string, { disabled?: boolean }>>;
+  providerMap: Readonly<Record<string, JevDecisionRow>>;
+  providerQuotaStates: ProviderQuotaStates;
   providers: ProviderOption[];
   models: ModelOption[];
+  capabilityModels?: ModelOption[];
+  initialDraft?: ComboItem;
   onClose: () => void;
   onSubmit: (item: ComboItem) => Promise<{ ok: boolean; error?: string }>;
 }) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [draft, setDraft] = useState<ComboItem>(() => emptyDraft());
+  const [draft, setDraft] = useState<ComboItem>(() => initialDraft
+    ? { ...initialDraft, targets: initialDraft.targets.map(target => ({ ...target })) }
+    : emptyDraft());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const effortMap = useMemo(() => {
     const map = new Map<string, string[] | undefined>();
-    for (const model of models) {
+    for (const model of capabilityModels) {
       map.set(`${model.provider}/${model.id}`, model.reasoningEfforts);
     }
     return map;
-  }, [models]);
+  }, [capabilityModels]);
   const allowedEfforts = useMemo(
-    () => intersectComboEfforts(draft.targets, effortMap),
-    [draft.targets, effortMap],
+    () => intersectComboEfforts(draft.targets, effortMap, draft.reasoningEffortMode ?? "strict"),
+    [draft.targets, effortMap, draft.reasoningEffortMode],
+  );
+  const allTargetsExhausted = comboQuotaState(draft.targets, providerQuotaStates, providerMap) === "exhausted";
+  const isJevPreset = initialDraft?.strategy === "jev";
+  const jevCollision = isJevPreset && (
+    existingIds.includes(draft.id.trim())
+    || (!!draft.alias?.trim() && existingAliases.includes(draft.alias.trim()))
   );
 
   useEffect(() => {
@@ -65,11 +94,12 @@ export function AddComboModal({
     const code = validateComboDraft(draft, {
       existingIds,
       existingAliases,
+      combos,
       isCreate: true,
       providers: providerMap,
     });
     if (code) {
-      setError(t(`cws.err.${code}`));
+      setError(comboDraftErrorText(t, code, draft, providerMap));
       return;
     }
     setBusy(true);
@@ -91,19 +121,28 @@ export function AddComboModal({
     <dialog
       ref={dialogRef}
       className="modal-overlay"
+      data-combo-preset={isJevPreset ? "jev-auto" : undefined}
       aria-labelledby="cwi-add-title"
       onCancel={handleCancel}
     >
       <button type="button" className="modal-backdrop-dismiss" aria-label={t("common.close")} tabIndex={-1} onClick={requestClose} />
-      <div className="modal-card" style={{ width: "min(560px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card cwi-combo-modal" onClick={(e) => e.stopPropagation()}>
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
           <h3 id="cwi-add-title" style={{ margin: 0 }}>{t("cws.addTitle")}</h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={requestClose} disabled={busy} aria-label={t("common.close")}>
             <IconX width={16} height={16} />
           </button>
         </div>
-        <p className="muted" style={{ marginTop: 0, maxWidth: "62ch", overflowWrap: "anywhere" }}>{t("cws.addSubtitle")}</p>
+        <p className="muted" style={{ marginTop: 0, maxWidth: "62ch", overflowWrap: "anywhere" }}>
+          {isJevPreset ? t("cws.jev.setupHint") : t("cws.addSubtitle")}
+        </p>
         {error && <Notice tone="err">{error}</Notice>}
+        {jevCollision && <Notice tone="err">{t("cws.jev.exists")}</Notice>}
+        {allTargetsExhausted && (
+          <div className="cwi-quota-banner" role="status" aria-live="polite">
+            {t("cws.quota.allExhausted")}
+          </div>
+        )}
         <div className="cwi-modal-form">
           <div className="cwi-field">
             <label htmlFor="cwi-new-id">{t("cws.field.id")}</label>
@@ -122,6 +161,19 @@ export function AddComboModal({
               {t("cws.field.idInternalHint")}
             </p>
           </div>
+          <ComboRoutingEditor
+            apiBase={apiBase}
+            routingRevision={routingRevision}
+            draft={draft}
+            providers={providers}
+            models={models}
+            capabilityModels={capabilityModels}
+            providerQuotaStates={providerQuotaStates}
+            disabled={busy}
+            inDialog
+            offerSubscriptionsOnly={initialDraft?.quotaOnlyFallback === true}
+            onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+          />
           <div className="cwi-field">
             <label htmlFor="cwi-new-alias">{t("cws.field.alias")}</label>
             <input
@@ -145,17 +197,22 @@ export function AddComboModal({
               })}
             </p>
           </div>
-          <div className="cwi-field">
-            <span className="field-label">{t("cws.strategy")}</span>
-            <StrategySeg
-              value={draft.strategy}
+          {draft.strategy === "jev" && (
+            <ComboJevDecisionSection
+              idPrefix="cwi-new"
+              apiBase={apiBase}
+              combo={draft}
+              combos={combos}
+              providers={providers}
+              models={models}
+              decisionProvider={draft.decisionProvider ?? null}
+              decisionModel={draft.decisionModel ?? null}
+              decisionTimeoutMs={draft.decisionTimeoutMs ?? null}
+              sessionPin={draft.sessionPin}
               disabled={busy}
-              onChange={(strategy) => setDraft((d) => ({ ...d, strategy }))}
+              onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
             />
-            <p className="muted" style={{ fontSize: 12, margin: "8px 0 0" }}>
-              {draft.strategy === "failover" ? t("cws.strategy.failoverHint") : t("cws.strategy.roundRobinHint")}
-            </p>
-          </div>
+          )}
           <div className="cwi-field">
             <label htmlFor="cwi-new-effort">{t("cws.field.defaultEffort")}</label>
             <EffortSelect
@@ -191,23 +248,18 @@ export function AddComboModal({
               </p>
             </div>
           )}
-          <div className="cwi-field">
-            <span className="field-label">{t("cws.targets")}</span>
-            <TargetEditor
-              targets={draft.targets}
-              strategy={draft.strategy}
-              providers={providers}
-              models={models}
-              onChange={(targets) => setDraft((d) => ({ ...d, targets }))}
-            />
-            <p className="muted" style={{ fontSize: 12, margin: "8px 0 0" }}>
-              {draft.strategy === "failover" ? t("cws.targets.failoverHint") : t("cws.targets.roundRobinHint")}
-            </p>
-          </div>
+          <ComboCapabilities
+            targets={draft.targets}
+            models={capabilityModels}
+            imageInput={draft.imageInput ?? "auto"}
+            reasoningEffortMode={draft.reasoningEffortMode ?? "strict"}
+            disabled={busy}
+            onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+          />
         </div>
         <div className="cwi-modal-actions">
           <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={busy}>{t("common.cancel")}</button>
-          <button type="button" className="btn btn-primary" onClick={() => { void submit(); }} disabled={busy}>
+          <button type="button" className="btn btn-primary" onClick={() => { void submit(); }} disabled={busy || allTargetsExhausted || jevCollision}>
             {busy ? t("common.saving") : t("cws.create")}
           </button>
         </div>

@@ -1,35 +1,52 @@
+import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
+import type { MainAccountHardLockStatus } from "../codex/main-account-hard-lock";
+import type { MainAccountExternalUsageWarning } from "../codex/main-account-external-usage";
 import { getCodexAccountHealthSnapshot, type CodexCooldownSource } from "../codex/routing";
-import { getAnthropicAccountHealthSnapshot } from "./anthropic-routing";
+import { anthropicRoutingFor } from "./anthropic-routing";
 import { isAccountNeedsReauth } from "../codex/account-runtime-state";
-import { getCodexAccountCredential, listCodexAccountIds } from "../codex/account-store";
+import { getCodexAccountCredential, listCodexAccountIds, readCodexAccountRecord } from "../codex/account-store";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
-import { configuredAdminToken } from "../lib/admin-secrets";
-import { readRuntimePort } from "../config";
-import {
-  LOCAL_ATTESTATION_CHALLENGE_HEADER,
-  LOCAL_ATTESTATION_PROOF_HEADER,
-  createLocalAttestationChallenge,
-  verifyLocalAttestationProof,
-} from "../lib/local-management-attestation";
+import { readRuntimePort } from "../config/process-state";
+import { LOCAL_MANAGEMENT_READ_PATHS } from "../lib/local-management-capability";
 import { maskAccountId } from "../lib/privacy";
-import { findLiveProxy, probeHostname } from "../server/proxy-liveness";
-import { loadAuthStore, peekAuthStore, peekOAuthRefreshIntent, readOAuthRefreshIntent } from "./store";
+import { findLiveProxy } from "../server/proxy-liveness";
+import { fetchBoundLocalManagementRead } from "../server/local-management-read-client";
+import { accountNeedsReauthForStatus, loadAuthStore, peekAuthStore, peekOAuthRefreshIntent, readOAuthRefreshIntent } from "./store";
 import type { ProviderAccount } from "./types";
 
 export type OAuthAccountHealth =
   | { status: "healthy" }
   | { status: "cooldown"; until: string; reason: "rate_limit" | "quota" }
+  | { status: "reauth_required"; reason: OAuthReauthReason }
+  | { status: "warning"; reason: "refresh_conflict" | "metadata_mismatch" | "stale_credentials" | "validation_pending" };
+
+/** Why an OAuth account needs reauthentication. `verify_account` is distinct from a dead
+ * credential: the grant is alive but the provider blocks the account until a human
+ * verifies it, so a plain re-login without that verification will not help. */
+export type OAuthReauthReason = "unauthorized" | "forbidden" | "refresh_failed" | "verify_account" | "tos_violation";
+
+/**
+ * Codex-pool health: the same shape minus the provider-verification cause, which only
+ * the generic OAuth quarantine produces. Narrowing the return keeps Codex DTOs on
+ * `CodexAccountReauthReason` without a lossy re-narrow at every consumer.
+ */
+export type CodexPoolAccountHealth =
+  | { status: "healthy" }
+  | { status: "cooldown"; until: string; reason: "rate_limit" | "quota" }
   | { status: "reauth_required"; reason: "unauthorized" | "forbidden" | "refresh_failed" }
-  | { status: "warning"; reason: "refresh_conflict" | "metadata_mismatch" | "stale_credentials" };
+  | { status: "warning"; reason: "refresh_conflict" | "metadata_mismatch" | "stale_credentials" | "validation_pending" };
 
 export type OAuthHealthLabel =
   | "Healthy"
   | "Rate limited"
   | "Quota limited"
   | "Reauthentication required"
+  | "Verification required"
+  | "Account suspended"
   | "Refresh failed"
   | "Metadata mismatch"
-  | "Credential conflict";
+  | "Credential conflict"
+  | "Validation pending";
 
 /** Shared masked-id fallback when `maskAccountId` returns nullish. */
 export const MASKED_ACCOUNT_FALLBACK = "account-…????";
@@ -62,7 +79,7 @@ type OAuthWarningReason = "refresh_conflict" | "metadata_mismatch" | "stale_cred
 
 export function projectOAuthAccountHealth(input: {
   needsReauth?: boolean;
-  reauthReason?: "unauthorized" | "forbidden" | "refresh_failed";
+  reauthReason?: OAuthReauthReason;
   cooldownUntilMs?: number;
   cooldownReason?: "rate_limit" | "quota";
   warningReason?: OAuthWarningReason;
@@ -93,8 +110,17 @@ export function projectOAuthAccountHealth(input: {
 export const CODEX_REAUTH_ACTION = "reauthenticate via the dashboard Codex account pool";
 
 function actionFor(provider: string, health: OAuthAccountHealth): string | undefined {
+  if (health.status === "warning" && health.reason === "validation_pending") {
+    return "wait for quota recovery, then click Refresh quotas in the dashboard Codex account pool to finish validation";
+  }
   if (health.status === "reauth_required") {
     if (provider === "codex") return CODEX_REAUTH_ACTION;
+    if (health.reason === "tos_violation") {
+      return `the provider suspended this account for a Terms of Service violation; appeal with the provider before running \`ocx login ${provider}\` again`;
+    }
+    if (health.reason === "verify_account") {
+      return `verify the account with the provider in a browser, then run \`ocx login ${provider}\``;
+    }
     return `run \`ocx login ${provider}\``;
   }
   if (health.status === "cooldown") {
@@ -114,9 +140,14 @@ export function oauthHealthLabel(health: OAuthAccountHealth): OAuthHealthLabel {
     case "cooldown":
       return health.reason === "rate_limit" ? "Rate limited" : "Quota limited";
     case "reauth_required":
-      return health.reason === "refresh_failed" ? "Refresh failed" : "Reauthentication required";
+      if (health.reason === "refresh_failed") return "Refresh failed";
+      if (health.reason === "verify_account") return "Verification required";
+      if (health.reason === "tos_violation") return "Account suspended";
+      return "Reauthentication required";
     case "warning":
       switch (health.reason) {
+        case "validation_pending":
+          return "Validation pending";
         case "refresh_conflict":
           return "Credential conflict";
         case "metadata_mismatch":
@@ -182,13 +213,19 @@ export function projectStoredOAuthAccountHealth(
   now = Date.now(),
   opts: { observeOnly?: boolean } = {},
 ): OAuthAccountHealth {
-  const anthropicSnap = provider === "anthropic"
-    ? getAnthropicAccountHealthSnapshot(account.id, now)
+  const anthropicSnap = isAnthropicInstanceId(provider)
+    ? anthropicRoutingFor(provider).getAnthropicAccountHealthSnapshot(account.id, now)
     : null;
+  const needsReauth = accountNeedsReauthForStatus(provider, account, now);
   return projectOAuthAccountHealth({
-    needsReauth: account.needsReauth === true,
-    reauthReason: account.needsReauth === true ? "refresh_failed" : undefined,
+    needsReauth,
+    reauthReason: needsReauth
+      ? (account.needsReauthCause === "tos_violation" ? "tos_violation" : account.needsReauthReason ?? "refresh_failed")
+      : undefined,
     cooldownUntilMs: anthropicSnap?.cooldownUntil,
+    // Same mapping as the Codex pool's `cooldownReasonFromSource`: only a Retry-After is
+    // request-rate throttling. A reset-derived cooldown means a usage window is spent, which
+    // is quota, and reporting it as a rate limit would tell the operator to retry shortly.
     cooldownReason: anthropicSnap?.cooldownSource === "retry-after" ? "rate_limit" : anthropicSnap ? "quota" : undefined,
     warningReason: detectOAuthWarning(provider, account, opts.observeOnly === true, now),
     now,
@@ -198,17 +235,62 @@ export function projectStoredOAuthAccountHealth(
 export function projectCodexAccountHealth(input: {
   accountId: string;
   needsReauth: boolean;
+  reauthReason?: "unauthorized" | "forbidden" | "refresh_failed";
   now?: number;
-}): OAuthAccountHealth {
+}): CodexPoolAccountHealth {
+  // One read serves every verdict below. Each lookup re-reads and re-hardens the whole store
+  // file, and the main account lives in the native Codex auth file rather than the pool store,
+  // so a lookup for it could only ever miss.
+  const stored = input.accountId !== MAIN_CODEX_ACCOUNT_ID ? readCodexAccountRecord(input.accountId) : null;
+  const record = stored?.deletedAt == null ? stored : null;
+
+  // A successful quota read is not evidence that model authorization recovered.
+  // Preserve this guidance until validation succeeds or reauthentication replaces it.
+  const validationAuthFailed = record !== null
+    && record.codexValidationPending === true
+    && record.lastCodexValidationStatus === "failed"
+    && (record.lastCodexValidationError === "http_status:401" || record.lastCodexValidationError === "http_status:403");
+
+  // A persisted terminal verdict outranks the in-memory reauth flag rather than duplicating it:
+  // the flag lives in this process and a revoked grant does not. Without it, an account whose
+  // grant was revoked upstream keeps its login-time `lastCodexValidationStatus: "ok"` and every
+  // surface reports it healthy until someone tries to use it (#4120). Only a re-login clears the
+  // marker, so `reauth_required` is the accurate projection — and it is deliberately checked
+  // ahead of any cooldown, because telling an operator to wait out a rate limit on a credential
+  // that will never work again is a false promise.
+  const terminalGrantFailure = record !== null
+    && record.lastCodexValidationTerminal === true
+    && record.lastCodexValidationStatus === "failed";
+
+  const needsReauth = input.needsReauth || validationAuthFailed || terminalGrantFailure;
+
+  // A stored verification failure carries its own cause. When the caller did not name a
+  // reason, surface the persisted one instead of flattening every verdict into
+  // `refresh_failed`.
+  const storedVerificationFailed = validationAuthFailed || terminalGrantFailure;
+  const storedFailureReason: "unauthorized" | "forbidden" | undefined = !storedVerificationFailed
+    ? undefined
+    : record?.lastCodexValidationError === "http_status:403" ? "forbidden"
+      : record?.lastCodexValidationError === "http_status:401" ? "unauthorized"
+      : undefined;
+
+  // Deferred validation is only worth reporting while the credential itself is still viable. A
+  // revoked grant needs a re-login, not a "Refresh quotas" click, so reauth is resolved first.
+  if (!needsReauth && record?.codexValidationPending) {
+    return { status: "warning", reason: "validation_pending" };
+  }
   const now = input.now ?? Date.now();
   const snap = getCodexAccountHealthSnapshot(input.accountId, now);
+  // Safe narrowing: every reason above is Codex-scoped (`verify_account` only enters
+  // through the generic OAuth quarantine path), so the shared projector cannot
+  // produce it here despite the wider return type.
   return projectOAuthAccountHealth({
-    needsReauth: input.needsReauth,
-    reauthReason: input.needsReauth ? "refresh_failed" : undefined,
+    needsReauth,
+    reauthReason: needsReauth ? (input.reauthReason ?? storedFailureReason ?? "refresh_failed") : undefined,
     cooldownUntilMs: snap?.cooldownUntil,
     cooldownReason: cooldownReasonFromSource(snap?.cooldownSource),
     now,
-  });
+  }) as CodexPoolAccountHealth;
 }
 
 /**
@@ -274,13 +356,11 @@ function collectLocalCodexEntries(now: number): OAuthHealthEntry[] {
     const hasPoolCredential = accountId !== MAIN_CODEX_ACCOUNT_ID && getCodexAccountCredential(accountId) !== null;
     if (!hasPoolCredential && !needsReauth && !snap) continue;
 
-    const health = projectOAuthAccountHealth({
-      needsReauth,
-      reauthReason: needsReauth ? "refresh_failed" : undefined,
-      cooldownUntilMs: snap?.cooldownUntil,
-      cooldownReason: cooldownReasonFromSource(snap?.cooldownSource),
-      now,
-    });
+    // Call the projector rather than inlining a second copy of it. This collector serves the CLI
+    // (`ocx status`, `ocx doctor`) while the dashboard DTO goes through projectCodexAccountHealth,
+    // and the duplicated body is exactly how the CLI would have kept reporting a revoked account
+    // as healthy after the dashboard stopped.
+    const health = projectCodexAccountHealth({ accountId, needsReauth, now });
     pushEntry(entries, "codex", accountId, health);
   }
   return entries;
@@ -309,7 +389,10 @@ export function collectOAuthHealthEntries(
   return entries;
 }
 
+export type CodexMainAccountPolicyHealth = MainAccountHardLockStatus & { externalUsage?: MainAccountExternalUsageWarning };
+
 type ProxyCodexAccountHealth = {
+  mainAccountHardLock?: unknown;
   id: string;
   health?: OAuthAccountHealth;
   needsReauth?: boolean;
@@ -328,58 +411,53 @@ function coerceRemoteAccountHealth(
 }
 
 type LiveProxyCodexHealthResult = {
+  mainAccountHardLock?: CodexMainAccountPolicyHealth;
   source: CodexHealthSource;
   entries: OAuthHealthEntry[] | null;
 };
 
-async function fetchCodexHealthFromLiveProxy(
-  fetchImpl: typeof fetch = fetch,
+/** Whitelisted projection: never forward account metadata or arbitrary management fields. */
+export function projectMainAccountPolicyHealth(value: unknown): CodexMainAccountPolicyHealth | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const thresholds = raw.thresholds as { short?: unknown; long?: unknown } | undefined;
+  const percent = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100;
+  if (typeof raw.enabled !== "boolean" || typeof raw.state !== "string"
+    || !(raw.enabled ? ["unknown", "ready", "blocked"] : ["off"]).includes(raw.state)
+    || !thresholds || !percent(thresholds.short) || !percent(thresholds.long)
+    || !Number.isInteger(thresholds.short) || !Number.isInteger(thresholds.long)
+    || thresholds.short < 80 || thresholds.short > thresholds.long) return undefined;
+  const result: CodexMainAccountPolicyHealth = { enabled: raw.enabled,
+    state: raw.state as MainAccountHardLockStatus["state"], thresholds: { short: thresholds.short, long: thresholds.long } };
+  if (raw.window === "short" || raw.window === "long") result.window = raw.window;
+  if (typeof raw.resetAt === "number" && Number.isFinite(raw.resetAt)) result.resetAt = raw.resetAt;
+  const warning = raw.externalUsage as Partial<MainAccountExternalUsageWarning> | undefined;
+  if (warning && (warning.window === "short" || warning.window === "long")
+    && percent(warning.fromPercent) && percent(warning.toPercent)
+    && typeof warning.observedAt === "number" && Number.isFinite(warning.observedAt)) {
+    result.externalUsage = { window: warning.window, fromPercent: warning.fromPercent,
+      toPercent: warning.toPercent, observedAt: warning.observedAt };
+  }
+  return result;
+}
+
+export async function fetchCodexHealthFromLiveProxy(
+  fetchImpl: typeof fetch | undefined = undefined,
   findLiveProxyImpl: typeof findLiveProxy = findLiveProxy,
   readRuntimePortImpl: typeof readRuntimePort = readRuntimePort,
 ): Promise<LiveProxyCodexHealthResult> {
   const live = await findLiveProxyImpl();
   if (!live) return { source: "unavailable", entries: null };
-  // This is a management-plane endpoint. A data-plane service token is intentionally not
-  // interchangeable with the admin credential even on loopback.
-  const token = configuredAdminToken();
-  const headers: Record<string, string> = {};
   try {
-    if (token) {
-      // Public /healthz identity is intentionally forgeable enough for liveness, not
-      // strong enough to receive a bearer. Prove the listener knows the per-process
-      // secret stored in the protected runtime record before attaching the admin token.
-      if (live.source !== "runtime" || live.pid === null) {
-        return { source: "management-api-unavailable", entries: null };
-      }
-      const attestedPid = live.pid;
-      const runtime = readRuntimePortImpl(attestedPid);
-      if (!runtime?.attestationSecret || runtime.port !== live.port) {
-        return { source: "management-api-unavailable", entries: null };
-      }
-      const challenge = createLocalAttestationChallenge();
-      const proofResponse = await fetchImpl(
-        `http://${probeHostname(live.hostname)}:${live.port}/healthz`,
-        {
-          headers: { [LOCAL_ATTESTATION_CHALLENGE_HEADER]: challenge },
-          signal: AbortSignal.timeout(4000),
-        },
-      );
-      const proof = proofResponse.headers.get(LOCAL_ATTESTATION_PROOF_HEADER);
-      if (!proofResponse.ok || !verifyLocalAttestationProof(
-        runtime.attestationSecret,
-        challenge,
-        attestedPid,
-        live.port,
-        proof,
-      )) {
-        return { source: "management-api-unavailable", entries: null };
-      }
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const res = await fetchImpl(
-      `http://${probeHostname(live.hostname)}:${live.port}/api/codex-auth/accounts`,
-      { headers, signal: AbortSignal.timeout(4000) },
+    const read = await fetchBoundLocalManagementRead(
+      live,
+      LOCAL_MANAGEMENT_READ_PATHS.codexAccounts,
+      { fetchImpl, readRuntime: readRuntimePortImpl, timeoutMs: 4_000 },
     );
+    if (read.kind === "unavailable") {
+      return { source: "management-api-unavailable", entries: null };
+    }
+    const res = read.response;
     if (res.status === 401 || res.status === 403) {
       return { source: "management-auth-failed", entries: null };
     }
@@ -391,7 +469,10 @@ async function fetchCodexHealthFromLiveProxy(
       if (!account?.id || typeof account.id !== "string") continue;
       pushEntry(entries, "codex", account.id, coerceRemoteAccountHealth(account));
     }
-    return { source: "management-api", entries };
+    const mainAccountHardLock = projectMainAccountPolicyHealth(
+      json.accounts.find(account => account?.id === MAIN_CODEX_ACCOUNT_ID)?.mainAccountHardLock,
+    );
+    return { source: "management-api", entries, ...(mainAccountHardLock ? { mainAccountHardLock } : {}) };
   } catch {
     return { source: "management-api-unavailable", entries: null };
   }
@@ -405,6 +486,7 @@ export type CodexHealthSource =
   | "management-api-unavailable";
 
 export type OAuthCliHealthReport = {
+  mainAccountHardLock?: CodexMainAccountPolicyHealth;
   entries: OAuthHealthEntry[];
   codexHealthSource: CodexHealthSource;
 };
@@ -437,7 +519,8 @@ export async function collectOAuthHealthEntriesForCli(
   );
   if (remote.entries) {
     for (const entry of remote.entries) entries.push(entry);
-    return { entries, codexHealthSource: "management-api" };
+    return { entries, codexHealthSource: "management-api",
+      ...(remote.mainAccountHardLock ? { mainAccountHardLock: remote.mainAccountHardLock } : {}) };
   }
   return { entries, codexHealthSource: remote.source };
 }

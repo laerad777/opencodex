@@ -3,25 +3,26 @@
  *
  * `usage.jsonl` stays canonical; this module maintains a rebuildable SQLite
  * projection (ADR-1, ADR-8). On every open/query it verifies schema version,
- * file identity, integrity, and byte offset, then appends whatever complete
+ * file identity and byte offset, then appends whatever complete
  * JSONL rows arrived since the last index. Missing/corrupt/stale index or a
  * replaced/truncated source triggers an automatic full rebuild; canonical
  * history is never touched.
+ *
+ * A full rebuild of a ledger of at least `REQUEST_HISTORY_WORKER_REBUILD_MIN_BYTES`
+ * runs on a worker thread (#6990): the worker writes a private build file and
+ * this thread swaps it in once complete. Async readers wait for it; the
+ * routing-time sync entry never waits and throws `RequestHistoryIndexBusyError`.
+ * Full integrity scans run on that worker at open and periodically while in
+ * use, never synchronously on the serving thread (#7966).
  */
 
 import { Database } from "bun:sqlite";
-import {
-  closeSync,
-  existsSync,
-  fstatSync,
-  openSync,
-  readSync,
-  unlinkSync,
-} from "node:fs";
+import { existsSync, renameSync, unlinkSync } from "node:fs";
 import { getConfigDir } from "../../config";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
 import {
   currentUsageLogRevision,
+  encodePersistedRequestedModel,
   normalizeUsageEntryForTest,
   usageLogPath,
   type PersistedUsageEntry,
@@ -39,6 +40,24 @@ import {
   InvalidCursorError,
   type HistoryCursor,
 } from "./cursor";
+import {
+  ingestSourceTail,
+  metaValue,
+  recordSourceMeta,
+  RequestHistoryIndexStaleError,
+  resetAndCreateSchema,
+  setMeta,
+} from "./ingest";
+import { buildFilePath, removeBuildFiles } from "./build-file";
+import { RebuildWorkerJob } from "./rebuild-job";
+import { RequestHistoryIntegrityMonitor, type RequestHistoryIntegrityOptions } from "./integrity";
+import { isHistoryIndexCorruption } from "./sqlite-errors";
+
+export {
+  REQUEST_HISTORY_INSERT_BATCH,
+  REQUEST_HISTORY_MAX_RECORD_BYTES,
+  REQUEST_HISTORY_READ_CHUNK_BYTES,
+} from "./ingest";
 
 export interface RequestHistoryIndexMeta {
   schemaVersion: number;
@@ -75,35 +94,113 @@ export interface RequestHistoryPage {
 
 export const REQUEST_HISTORY_MAX_PAGE_SIZE = 100;
 export const REQUEST_HISTORY_DEFAULT_PAGE_SIZE = 50;
-export const REQUEST_HISTORY_INSERT_BATCH = 500;
-export const REQUEST_HISTORY_READ_CHUNK_BYTES = 64 * 1024;
-// The SQLite index is a disposable projection. Complete JSONL records above
-// this bound are omitted from the projection; the canonical usage.jsonl is
-// never truncated or rewritten by the indexer.
-export const REQUEST_HISTORY_MAX_RECORD_BYTES = 1024 * 1024;
+// Ledgers at least this large rebuild on the worker; smaller ones rebuild
+// inline, where a worker spawn would cost more than the ingest.
+export const REQUEST_HISTORY_WORKER_REBUILD_MIN_BYTES = 1024 * 1024;
+// A worker build that failed for any reason but a replaced ledger is not
+// retried by routing-time reads for this long, so a persistent failure (disk
+// full, unreadable ledger) cannot spawn a worker on every routing decision.
+const WORKER_FAILURE_COOLDOWN_MS = 30_000;
+// Async readers wait for at most this many worker rebuilds before reporting the
+// index busy (a ledger replaced again during every build).
+const MAX_ASYNC_REFRESH_BUILDS = 4;
+
+/** The index is being rebuilt in the background; routing treats history as unknown meanwhile. */
+export class RequestHistoryIndexBusyError extends Error {
+  readonly code = "request_history_index_busy";
+  constructor(message = "request-history index is rebuilding") {
+    super(message);
+    this.name = "RequestHistoryIndexBusyError";
+  }
+}
+
+/** The index was closed while a reader waited for its rebuild. */
+export class RequestHistoryIndexClosedError extends Error {
+  readonly code = "request_history_index_closed";
+  constructor(message = "request-history index was closed during a rebuild") {
+    super(message);
+    this.name = "RequestHistoryIndexClosedError";
+  }
+}
+
+interface WorkerRebuild {
+  readonly job: RebuildJob;
+  readonly promise: Promise<void>;
+}
+
+/** The part of a rebuild worker job the indexer drives; tests substitute a failing one. */
+type RebuildJob = Pick<RebuildWorkerJob, "build" | "dispose" | "afterExit">;
+let createRebuildJob: () => RebuildJob = () => new RebuildWorkerJob();
+
+/** Test seam: replace the worker job factory; `undefined` restores the real worker. */
+export function setRequestHistoryRebuildJobFactoryForTests(factory: (() => RebuildJob) | undefined): void {
+  createRebuildJob = factory ?? (() => new RebuildWorkerJob());
+}
+
+/** Internal signal: the refresh needs a rebuild that is running (or now started) on the worker. */
+class RebuildHandedOff {
+  constructor(readonly rebuild: WorkerRebuild) {}
+}
+
+/** An initial integrity check, or a scanner draining before index replacement. */
+class IntegrityHandedOff {
+  constructor(readonly promise: Promise<void>) {}
+}
 
 let db: Database | null = null;
 let dbPath = "";
 let openPromise: Promise<RequestHistoryIndexMeta> | null = null;
+let manualRebuild: Promise<RequestHistoryIndexMeta> | null = null;
+let workerRebuild: WorkerRebuild | null = null;
+let workerFailure: { at: number; error: unknown } | null = null;
+let workerRebuildMinBytes = REQUEST_HISTORY_WORKER_REBUILD_MIN_BYTES;
+let maxAsyncRefreshBuilds = MAX_ASYNC_REFRESH_BUILDS;
+let buildSequence = 0;
+// Bumped by closeRequestHistoryIndex, so a rebuild finishing after a close is discarded.
+let indexLifetime = 0;
+let integrity = new RequestHistoryIntegrityMonitor();
+let integrityDrain: Promise<void> | null = null;
+let corruptHandle: Database | null = null;
+let validatedBuildPath: string | null = null;
+
+/** Test seam: replace integrity scheduling without leaving a scanner on an old file. */
+export function setRequestHistoryIntegrityOptionsForTests(options?: RequestHistoryIntegrityOptions): void {
+  closeRequestHistoryIndex();
+  integrity = new RequestHistoryIntegrityMonitor(options);
+}
+
+function stopIntegrityScan(): Promise<void> | null {
+  const pending = integrity.quiesce();
+  if (pending && !integrityDrain) {
+    const drained = pending.finally(() => {
+      if (integrityDrain === drained) integrityDrain = null;
+    });
+    integrityDrain = drained;
+  }
+  return integrityDrain;
+}
+
+/** Never delete/rename a database that a cancelled scanner may still hold on Windows. */
+function prepareIndexReplacement(): void {
+  const pending = stopIntegrityScan();
+  if (pending) throw new IntegrityHandedOff(pending);
+}
+
+/** Test seam: move the worker threshold; `undefined` restores the default. */
+export function setRequestHistoryWorkerRebuildMinBytesForTests(bytes: number | undefined): void {
+  workerRebuildMinBytes = bytes ?? REQUEST_HISTORY_WORKER_REBUILD_MIN_BYTES;
+}
+
+/** Test seam: how many worker rebuilds one async refresh waits for; `undefined` restores the default. */
+export function setRequestHistoryAsyncRefreshBuildsForTests(builds: number | undefined): void {
+  maxAsyncRefreshBuilds = builds ?? MAX_ASYNC_REFRESH_BUILDS;
+}
 
 function indexDbPath(): string {
   const dir = getConfigDir();
   const path = historyIndexPath(dir);
   recordOwnedConfigPath(dir, path);
   return path;
-}
-
-function metaValue(dbHandle: Database, key: string): string | null {
-  const row = dbHandle.query("SELECT value FROM schema_meta WHERE key = ?").get(key) as
-    | { value: string }
-    | undefined;
-  return row?.value ?? null;
-}
-
-function setMeta(dbHandle: Database, key: string, value: string | number): void {
-  dbHandle.query(
-    "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-  ).run(key, String(value));
 }
 
 function readIndexedMeta(dbHandle: Database): Omit<RequestHistoryIndexMeta, "dbPath"> {
@@ -135,198 +232,23 @@ function readStoredMetaField(dbHandle: Database, key: string): string {
   return metaValue(dbHandle, key) ?? "";
 }
 
-function sourceIdentityMatches(dbHandle: Database, revision: UsageLogRevision | null): boolean {
+export function sourceIdentityMatches(dbHandle: Database, revision: UsageLogRevision | null): boolean {
   const stored = readIndexedMeta(dbHandle);
   if (revision === null) return stored.sourceSize === 0;
   const storedPath = readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourcePath);
   if (!storedPath) return false;
-  const storedDev = Number(readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourceDev));
-  const storedIno = Number(readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourceIno));
+  // Compared as exact decimal strings; see UsageLogRevision for why ids are not Numbers.
+  const storedDev = readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourceDev);
+  const storedIno = readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourceIno);
   const storedBirthtimeMs = Number(readStoredMetaField(dbHandle, HISTORY_META_KEYS.sourceBirthtimeMs));
   return storedPath === revision.path
-    && storedDev === Number(revision.dev)
-    && storedIno === Number(revision.ino)
+    && storedDev === revision.dev
+    && storedIno === revision.ino
     && storedBirthtimeMs === Number(revision.birthtimeMs);
 }
 
-/** Extract the `requests` row columns from a canonical persisted entry. */
-function extractRow(entry: PersistedUsageEntry): Array<string | number | null> {
-  const attempts = entry.attempts;
-  return [
-    entry.requestId,
-    entry.timestamp,
-    entry.provider,
-    entry.model,
-    entry.requestedModel ?? null,
-    entry.status,
-    entry.surface ?? null,
-    entry.inboundProtocol ?? null,
-    entry.apiKeyId ?? null,
-    entry.conversationId ?? null,
-    entry.routeDecision?.routeKind ?? null,
-    entry.routeDecision?.profile?.id ?? null,
-    entry.routeDecision?.profile?.revision ?? null,
-    (attempts?.length ?? 0) > 1 ? 1 : 0,
-    entry.durationMs,
-    entry.firstOutputMs ?? null,
-    entry.usageStatus,
-    entry.usage ? JSON.stringify(entry.usage) : null,
-    entry.totalTokens ?? null,
-    entry.errorCode ?? null,
-    entry.terminalStatus ?? null,
-    entry.closeReason ?? null,
-    attempts?.length ?? 1,
-    entry.routeDecision ? JSON.stringify(entry.routeDecision) : null,
-    JSON.stringify(entry),
-  ];
-}
-
-const ROW_INSERT = `
-INSERT OR IGNORE INTO requests (
-  request_id, timestamp, provider, model, requested_model, status, surface,
-  inbound_protocol, api_key_id, conversation_id, route_kind, profile_id,
-  profile_revision, fallback, duration_ms, first_output_ms, usage_status,
-  usage_json, total_tokens, error_code, terminal_status, close_reason,
-  attempt_count, decision_json, row_json
-) VALUES (
-  ?, ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?, ?, ?,
-  ?, ?, ?, ?, ?
-)`;
-
-function parsedEntryFromLine(line: string): PersistedUsageEntry | null {
-  if (!line.trim()) return null;
-  try {
-    const parsed = JSON.parse(line) as PersistedUsageEntry;
-    if (parsed && typeof parsed === "object"
-      && typeof parsed.requestId === "string"
-      && typeof parsed.timestamp === "number"
-      && typeof parsed.provider === "string"
-      && typeof parsed.model === "string"
-      && typeof parsed.status === "number"
-      && typeof parsed.durationMs === "number") {
-      return parsed;
-    }
-  } catch {
-    /* skip partial / hand-edited lines, same as every other reader */
-  }
-  return null;
-}
-
-function ingestSourceTail(dbHandle: Database, path: string, fromOffset: number): number {
-  let inserted = 0;
-  let pending: Array<Array<string | number | null>> = [];
-  const insert = dbHandle.prepare(ROW_INSERT);
-  let fd: number | undefined;
-  try {
-    const commitBatch = () => {
-      dbHandle.transaction((rows: Array<Array<string | number | null>>) => {
-        for (const row of rows) {
-          // `changes` counts real inserts only; INSERT OR IGNORE replays add 0.
-          inserted += insert.run(...row).changes;
-        }
-      })(pending);
-      pending = [];
-    };
-    const ingestLine = (line: Buffer) => {
-      const entry = parsedEntryFromLine(line.toString("utf-8"));
-      if (!entry) return;
-      pending.push(extractRow(entry));
-      if (pending.length >= REQUEST_HISTORY_INSERT_BATCH) commitBatch();
-    };
-
-    fd = openSync(path, "r");
-    const stat = fstatSync(fd);
-    const size = Number(stat.size);
-    const readBuffer = Buffer.allocUnsafe(REQUEST_HISTORY_READ_CHUNK_BYTES);
-    let position = fromOffset;
-    let nextOffset = fromOffset;
-    let fragments: Buffer[] = [];
-    let fragmentBytes = 0;
-    let oversized = false;
-    while (position < size) {
-      const requested = Math.min(readBuffer.length, size - position);
-      const bytesRead = readSync(fd, readBuffer, 0, requested, position);
-      if (bytesRead === 0) throw new Error("usage log changed while indexing");
-      let lineStart = 0;
-      for (let index = 0; index < bytesRead; index++) {
-        if (readBuffer[index] !== 0x0a) continue;
-        const segment = readBuffer.subarray(lineStart, index);
-        if (!oversized && fragmentBytes + segment.length <= REQUEST_HISTORY_MAX_RECORD_BYTES) {
-          const line = fragments.length === 0
-            ? segment
-            : Buffer.concat([...fragments, segment], fragmentBytes + segment.length);
-          ingestLine(line);
-        }
-        fragments = [];
-        fragmentBytes = 0;
-        oversized = false;
-        lineStart = index + 1;
-        nextOffset = position + index + 1;
-      }
-      const remainder = readBuffer.subarray(lineStart, bytesRead);
-      if (!oversized && fragmentBytes + remainder.length <= REQUEST_HISTORY_MAX_RECORD_BYTES) {
-        // Copy because readBuffer is reused on the next iteration.
-        fragments.push(Buffer.from(remainder));
-        fragmentBytes += remainder.length;
-      } else if (remainder.length > 0) {
-        fragments = [];
-        fragmentBytes = 0;
-        oversized = true;
-      }
-      position += bytesRead;
-    }
-    if (pending.length > 0) commitBatch();
-    const current = readIndexedMeta(dbHandle);
-    setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, nextOffset);
-    setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, current.indexedRows + inserted);
-    setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, Number(stat.size));
-    setMeta(dbHandle, HISTORY_META_KEYS.sourceMtimeMs, Number(stat.mtimeMs));
-    setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
-    return inserted;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-    // Windows file locks: an unterminated prepared statement keeps the DB
-    // file busy after close (verified on Bun 1.3.14). Finalize always.
-    insert.finalize();
-  }
-}
-
-function resetAndCreateSchema(dbHandle: Database): void {
-  dbHandle.exec("DROP TABLE IF EXISTS requests");
-  dbHandle.exec("DROP TABLE IF EXISTS schema_meta");
-  dbHandle.exec(HISTORY_DDL);
-  setMeta(dbHandle, HISTORY_META_KEYS.schemaVersion, HISTORY_SCHEMA_VERSION);
-  setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
-  setMeta(dbHandle, HISTORY_META_KEYS.lastError, "rebuilt");
-}
-
-function recordSourceMeta(dbHandle: Database, revision: UsageLogRevision | null): void {
-  setMeta(dbHandle, HISTORY_META_KEYS.sourcePath, revision?.path ?? "");
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceDev, revision?.dev ?? 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceIno, revision?.ino ?? 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceBirthtimeMs, revision?.birthtimeMs ?? 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceSize, revision?.size ?? 0);
-  setMeta(dbHandle, HISTORY_META_KEYS.sourceMtimeMs, revision?.mtimeMs ?? 0);
-}
-
-function isHealthy(dbHandle: Database): boolean {
-  try {
-    const row = dbHandle.query("PRAGMA quick_check").get() as { quick_check?: string } | undefined;
-    return row?.quick_check === "ok";
-  } catch {
-    return false;
-  }
-}
-
-function destroyAndRecreate(path: string, reason: string): Database {
-  if (db) {
-    try { db.close(); } catch { /* already closed */ }
-    db = null;
-  }
+/** Remove the index file and its WAL side files. */
+function removeIndexFiles(path: string): void {
   // Windows: a partially-opened handle from a failed `new Database` can hold
   // the file briefly after the throw. Retry the unlink before recreating.
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -334,23 +256,35 @@ function destroyAndRecreate(path: string, reason: string): Database {
       for (const suffix of ["-wal", "-shm"] as const) {
         try { unlinkSync(`${path}${suffix}`); } catch { /* sidecar may not exist */ }
       }
-      unlinkSync(path);
-      break;
+      if (existsSync(path)) unlinkSync(path);
+      return;
     } catch {
-      if (attempt === 4) break;
+      if (attempt === 4) return;
       Bun.sleepSync(50);
     }
   }
+}
+
+function destroyAndRecreate(path: string, reason: string): Database {
+  prepareIndexReplacement();
+  if (db) {
+    try { db.close(); } catch { /* already closed */ }
+    db = null;
+  }
+  removeIndexFiles(path);
   const fresh = new Database(path, { create: true });
   fresh.exec("PRAGMA journal_mode = WAL");
   fresh.exec("PRAGMA busy_timeout = 5000");
   resetAndCreateSchema(fresh);
   setMeta(fresh, HISTORY_META_KEYS.lastError, reason);
   db = fresh;
+  corruptHandle = null;
+  validatedBuildPath = null;
   return fresh;
 }
 
 function openIndexDb(): Database {
+  if (integrityDrain) throw new IntegrityHandedOff(integrityDrain);
   const path = indexDbPath();
   if (db) return db;
   let handle: Database | undefined;
@@ -368,28 +302,33 @@ function openIndexDb(): Database {
       setMeta(handle, HISTORY_META_KEYS.builtAtMs, Date.now());
       setMeta(handle, HISTORY_META_KEYS.lastError, "created");
     }
-  } catch {
+  } catch (error) {
     // A partially-opened handle on a corrupt file can hold the OS lock on
     // Windows; close it before the destructive recreate.
     if (handle) {
       try { handle.close(); } catch { /* already unusable */ }
     }
+    if (!isHistoryIndexCorruption(error)) throw error;
     handle = destroyAndRecreate(path, "unreadable database recreated");
   }
   dbPath = path;
   db = handle;
+  if (validatedBuildPath === path) {
+    integrity.acceptRebuilt(handle, path);
+    validatedBuildPath = null;
+  }
   return handle;
 }
 
 function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
   try {
+    if (corruptHandle === dbHandle) {
+      destroyAndRecreate(dbPath, "integrity check failed; index rebuilt");
+      return "rebuilt";
+    }
     const storedVersion = metaValue(dbHandle, HISTORY_META_KEYS.schemaVersion);
     if (storedVersion !== String(HISTORY_SCHEMA_VERSION)) {
       destroyAndRecreate(dbPath, `schema version ${storedVersion ?? "missing"} -> ${HISTORY_SCHEMA_VERSION}`);
-      return "rebuilt";
-    }
-    if (!isHealthy(dbHandle)) {
-      destroyAndRecreate(dbPath, "integrity check failed; index rebuilt");
       return "rebuilt";
     }
     const revision = sourceIdentity();
@@ -397,16 +336,30 @@ function ensureSchemaAndIdentity(dbHandle: Database): "ready" | "rebuilt" {
       destroyAndRecreate(dbPath, "source identity changed; index rebuilt");
       return "rebuilt";
     }
+    const check = integrity.inspect(dbHandle, dbPath);
+    if (check.state === "pending") throw new IntegrityHandedOff(check.promise);
+    if (check.state === "unavailable") {
+      throw new RequestHistoryIndexBusyError("request-history integrity check unavailable");
+    }
+    if (check.state === "corrupt") {
+      corruptHandle = dbHandle;
+      destroyAndRecreate(dbPath, "integrity check failed; index rebuilt");
+      return "rebuilt";
+    }
     return "ready";
-  } catch {
+  } catch (error) {
+    if (!isHistoryIndexCorruption(error)) throw error;
     // A file that opens but is not actually SQLite (or is mid-corruption)
     // throws on the first statement; treat it as corrupt and rebuild.
+    corruptHandle = dbHandle;
+    integrity.markCorrupt(dbHandle);
     destroyAndRecreate(dbPath, "index unreadable; rebuilt");
     return "rebuilt";
   }
 }
 
 function fullRebuild(dbHandle: Database, reason: string): void {
+  prepareIndexReplacement();
   resetAndCreateSchema(dbHandle);
   setMeta(dbHandle, HISTORY_META_KEYS.lastError, reason);
   const path = usageLogPath();
@@ -417,6 +370,8 @@ function fullRebuild(dbHandle: Database, reason: string): void {
     setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, 0);
     setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, 0);
     setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
+    integrity.acceptRebuilt(dbHandle, dbPath);
+    corruptHandle = null;
     return;
   }
   const inserted = ingestSourceTail(dbHandle, path, 0);
@@ -424,16 +379,100 @@ function fullRebuild(dbHandle: Database, reason: string): void {
   setMeta(dbHandle, HISTORY_META_KEYS.indexedRows, inserted);
   setMeta(dbHandle, HISTORY_META_KEYS.indexedOffset, Math.max(current.indexedOffset, 0));
   setMeta(dbHandle, HISTORY_META_KEYS.builtAtMs, Date.now());
+  integrity.acceptRebuilt(dbHandle, dbPath);
+  corruptHandle = null;
 }
 
-function refreshLockedSync(): RequestHistoryIndexMeta {
+/**
+ * Start a worker rebuild of `revision`, or return null when no worker can be
+ * spawned (the caller then rebuilds inline, as before #6990).
+ */
+function workerCoolingDown(): boolean {
+  return workerFailure !== null && Date.now() - workerFailure.at < WORKER_FAILURE_COOLDOWN_MS;
+}
+
+function startWorkerRebuild(reason: string, revision: UsageLogRevision): WorkerRebuild | null {
+  let job: RebuildJob;
+  try {
+    job = createRebuildJob();
+  } catch {
+    return null;
+  }
+  const lifetime = indexLifetime;
+  const indexPath = dbPath || indexDbPath();
+  const buildPath = buildFilePath(indexPath, process.pid, ++buildSequence);
+  const rebuild: { job: RebuildJob; promise: Promise<void> } = { job, promise: Promise.resolve() };
+  rebuild.promise = job.build(indexPath, buildPath, reason, revision)
+    .then(() => {
+      if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+      installBuild(buildPath, indexPath);
+      workerFailure = null;
+    })
+    .catch((error: unknown) => {
+      // A replaced ledger is retried at once; a close is nobody's failure.
+      if (lifetime === indexLifetime && !(error instanceof RequestHistoryIndexStaleError)) {
+        workerFailure = { at: Date.now(), error };
+      }
+      throw error;
+    })
+    .finally(() => {
+      if (workerRebuild === rebuild) workerRebuild = null;
+      void job.afterExit(() => removeBuildFiles(buildPath));
+    });
+  // A rebuild started by the routing-time entry has no awaiting reader.
+  rebuild.promise.catch(() => undefined);
+  workerRebuild = rebuild;
+  return rebuild;
+}
+
+/** Swap a complete worker build in for the current index file. */
+function installBuild(buildPath: string, indexPath: string): void {
+  prepareIndexReplacement();
+  if (db) {
+    try { db.close(); } catch { /* already closed */ }
+    db = null;
+  }
+  removeIndexFiles(indexPath);
+  renameSync(buildPath, indexPath);
+  corruptHandle = null;
+  validatedBuildPath = indexPath;
+}
+
+/**
+ * Who is refreshing. Routing-time reads never rebuild a large ledger inline;
+ * async readers do once the worker has just failed, which is the pre-#6990
+ * behaviour and better than leaving history unavailable.
+ */
+type RefreshCaller = "routing" | "reader";
+
+/** Full rebuild, on the worker when the ledger is large enough to stall the event loop. */
+function rebuildFromLedger(handle: Database, reason: string, caller: RefreshCaller): void {
+  prepareIndexReplacement();
+  const revision = sourceIdentity();
+  if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
+    if (workerCoolingDown()) {
+      if (caller === "routing") {
+        const error = workerFailure!.error;
+        const cause = error instanceof Error ? error.message : String(error);
+        throw new RequestHistoryIndexBusyError(`request-history index rebuild failed recently: ${cause}`);
+      }
+    } else {
+      const rebuild = startWorkerRebuild(reason, revision);
+      if (rebuild) throw new RebuildHandedOff(rebuild);
+    }
+  }
+  fullRebuild(handle, reason);
+}
+
+function refreshOnceLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
+  if (workerRebuild) throw new RebuildHandedOff(workerRebuild);
   openIndexDb();
   const state = ensureSchemaAndIdentity(db!);
   const handle = db!;
   const revision = sourceIdentity();
   if (state === "rebuilt") {
-    fullRebuild(db!, "rebuilt after identity/schema mismatch");
-    return metaFor(db!);
+    rebuildFromLedger(handle, "rebuilt after identity/schema mismatch", caller);
+    return metaFor(handle);
   }
   const current = readIndexedMeta(handle);
   if (revision === null) {
@@ -444,48 +483,151 @@ function refreshLockedSync(): RequestHistoryIndexMeta {
   const tailNextOffset = current.indexedOffset;
   if (Number(revision.size) < tailNextOffset) {
     // Truncated source: offsets no longer make sense.
-    fullRebuild(handle, "source truncated; index rebuilt");
+    rebuildFromLedger(handle, "source truncated; index rebuilt", caller);
     return metaFor(handle);
   }
-    if (tailNextOffset < Number(revision.size)) {
-      const inserted = ingestSourceTail(handle, revision.path, tailNextOffset);
-      // A clean tail ingest proves the index is healthy: clear any earlier
-      // rebuild marker so status readers can distinguish rebuilds from tails.
-      if (inserted > 0) setMeta(handle, HISTORY_META_KEYS.lastError, "");
-    }
+  if (tailNextOffset < Number(revision.size)) {
+    const inserted = ingestSourceTail(handle, revision.path, tailNextOffset);
+    // A clean tail ingest proves the index is healthy: clear any earlier
+    // rebuild marker so status readers can distinguish rebuilds from tails.
+    if (inserted > 0) setMeta(handle, HISTORY_META_KEYS.lastError, "");
+  }
   return metaFor(handle);
 }
 
-/** Synchronous refresh for routing-time evidence reads (RI-06+). */
+function refreshLockedSync(caller: RefreshCaller): RequestHistoryIndexMeta {
+  try {
+    return refreshOnceLockedSync(caller);
+  } catch (error) {
+    // Metadata reads and incremental writes can encounter damage even between
+    // scheduled checks. Operational failures (busy, locked, I/O, full) propagate.
+    if (!isHistoryIndexCorruption(error)) throw error;
+    if (db) {
+      corruptHandle = db;
+      integrity.markCorrupt(db);
+    }
+    const handle = destroyAndRecreate(dbPath, "SQLite corruption; index rebuilt");
+    rebuildFromLedger(handle, "SQLite corruption; index rebuilt", caller);
+    return metaFor(handle);
+  }
+}
+
+/**
+ * Synchronous refresh for routing-time evidence reads (RI-06+). Never waits
+ * for a worker rebuild: while one runs (this call may start it), throws
+ * `RequestHistoryIndexBusyError`, which health scoring reads as unknown evidence.
+ */
 export function openRequestHistoryIndexSync(): RequestHistoryIndexMeta {
-  return refreshLockedSync();
+  if (manualRebuild) throw new RequestHistoryIndexBusyError();
+  try {
+    return refreshLockedSync("routing");
+  } catch (error) {
+    if (error instanceof RebuildHandedOff || error instanceof IntegrityHandedOff) throw new RequestHistoryIndexBusyError();
+    throw error;
+  }
+}
+
+async function refreshWaitingForWorker(fromManualRebuild = false): Promise<RequestHistoryIndexMeta> {
+  const lifetime = indexLifetime;
+  for (let builds = 0; ; ) {
+    if (manualRebuild && !fromManualRebuild) {
+      await manualRebuild;
+      if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+      continue;
+    }
+    let handedOff: RebuildHandedOff;
+    try {
+      return refreshLockedSync("reader");
+    } catch (error) {
+      if (error instanceof IntegrityHandedOff) {
+        await error.promise;
+        if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+        continue;
+      }
+      if (!(error instanceof RebuildHandedOff)) throw error;
+      handedOff = error;
+    }
+    // Only a refresh that needs yet another build hits the limit; one that
+    // follows a successful build returns that index above.
+    if (builds >= maxAsyncRefreshBuilds) throw new RequestHistoryIndexBusyError();
+    let failure: unknown = null;
+    await handedOff.rebuild.promise.catch((error: unknown) => { failure = error ?? new Error("rebuild failed"); });
+    builds += 1;
+    if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+    if (failure !== null && builds >= maxAsyncRefreshBuilds) throw failure;
+  }
 }
 
 /**
  * Open (and refresh) the index. Single-flight: concurrent callers share one
- * refresh. Never throws for missing/corrupt index or ledger state; those are
- * repaired or reflected in the returned meta.
+ * refresh, and wait for a worker rebuild without blocking the event loop.
+ * Missing/corrupt index or ledger state is repaired or reflected in the
+ * returned meta; a close during a rebuild rejects with
+ * `RequestHistoryIndexClosedError`.
  */
 export function openRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
   if (!openPromise) {
-    openPromise = Promise.resolve(refreshLockedSync()).finally(() => {
-      openPromise = null;
+    const pending = refreshWaitingForWorker().finally(() => {
+      if (openPromise === pending) openPromise = null;
     });
+    openPromise = pending;
   }
   return openPromise;
 }
 
 export function closeRequestHistoryIndex(): void {
+  indexLifetime += 1;
+  stopIntegrityScan();
+  corruptHandle = null;
+  validatedBuildPath = null;
+  const rebuild = workerRebuild;
+  workerRebuild = null;
+  workerFailure = null;
+  // The rebuild's own settlement removes its build files once the thread exits.
+  if (rebuild) void rebuild.job.dispose();
   if (db) {
     try { db.close(); } catch { /* ignore */ }
     db = null;
   }
   openPromise = null;
+  manualRebuild = null;
 }
 
 /** Force a full rebuild from the canonical ledger (CLI / tests). */
-export async function rebuildRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
+export function rebuildRequestHistoryIndex(): Promise<RequestHistoryIndexMeta> {
+  if (!manualRebuild) {
+    const pending = rebuildManually(indexLifetime).finally(() => {
+      if (manualRebuild === pending) manualRebuild = null;
+    });
+    manualRebuild = pending;
+  }
+  return manualRebuild;
+}
+
+async function rebuildManually(lifetime: number): Promise<RequestHistoryIndexMeta> {
+  const draining = stopIntegrityScan();
+  if (draining) await draining;
+  if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+  while (workerRebuild) await workerRebuild.promise.catch(() => undefined);
+  if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
   const handle = openIndexDb();
+  const revision = sourceIdentity();
+  if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
+    workerFailure = null;
+    const rebuild = startWorkerRebuild("manual rebuild requested", revision);
+    if (rebuild) {
+      try {
+        await rebuild.promise;
+        if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+        return refreshWaitingForWorker(true);
+      } catch (error) {
+        // A close is final; any other worker failure falls back to the inline rebuild below.
+        if (lifetime !== indexLifetime || error instanceof RequestHistoryIndexClosedError) throw error;
+      }
+      fullRebuild(openIndexDb(), "manual rebuild requested");
+      return metaFor(db!);
+    }
+  }
   fullRebuild(handle, "manual rebuild requested");
   return metaFor(handle);
 }
@@ -510,7 +652,9 @@ function queryRows(
   };
   if (filters.provider !== undefined) add("provider = ?", filters.provider);
   if (filters.model !== undefined) add("model = ?", filters.model);
-  if (filters.requestedModel !== undefined) add("requested_model = ?", filters.requestedModel);
+  // Rows store the bounded encoded form, so the lookup value must be encoded the
+  // same way — short selectors encode to themselves and still match verbatim.
+  if (filters.requestedModel !== undefined) add("requested_model = ?", encodePersistedRequestedModel(filters.requestedModel));
   if (filters.status !== undefined) add("status = ?", filters.status);
   if (filters.conversationId !== undefined) add("conversation_id = ?", filters.conversationId);
   if (filters.surface !== undefined) add("surface = ?", filters.surface);
@@ -537,6 +681,29 @@ function requireDb(): Database {
   return handle;
 }
 
+/** Invalidate only the live generation, including errors from routing's synchronous reads. */
+export function reportRequestHistoryCorruption(error: unknown, handle: Database): boolean {
+  if (!isHistoryIndexCorruption(error)) return false;
+  if (db === handle) {
+    corruptHandle = handle;
+    integrity.markCorrupt(handle);
+  }
+  return true;
+}
+
+/** Read-only operations may retry once after repair; ordinary SQLite failures propagate. */
+export async function withRequestHistoryRead<T>(read: (handle: Database, meta: RequestHistoryIndexMeta) => T): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const meta = await openRequestHistoryIndex();
+    const handle = requireDb();
+    try {
+      return read(handle, meta);
+    } catch (error) {
+      if (!reportRequestHistoryCorruption(error, handle) || attempt > 0) throw error;
+    }
+  }
+}
+
 function hydrateRow(row: HistoryQueryRow | undefined): PersistedUsageEntry | null {
   if (!row) return null;
   try {
@@ -555,7 +722,6 @@ export async function queryRequestHistory(
   rawCursor: string | null | undefined,
   pageSize: number | undefined,
 ): Promise<RequestHistoryPage> {
-  const meta = await openRequestHistoryIndex();
   const cursor = decodeHistoryCursor(rawCursor);
   if (rawCursor !== null && rawCursor !== undefined && cursor === null) {
     throw new InvalidCursorError();
@@ -564,8 +730,9 @@ export async function queryRequestHistory(
     Math.max(1, Math.trunc(pageSize ?? REQUEST_HISTORY_DEFAULT_PAGE_SIZE)),
     REQUEST_HISTORY_MAX_PAGE_SIZE,
   );
-  const handle = requireDb();
-  const { rows, fetched } = queryRows(handle, filters, cursor, limit);
+  const { rows, fetched, meta } = await withRequestHistoryRead((handle, meta) => ({
+    ...queryRows(handle, filters, cursor, limit), meta,
+  }));
   const hasMore = fetched > limit;
   const pageRows = rows.slice(0, limit);
   const entries: PersistedUsageEntry[] = [];
@@ -582,11 +749,9 @@ export async function queryRequestHistory(
 }
 
 export async function requestHistoryRowById(requestId: string): Promise<PersistedUsageEntry | null> {
-  await openRequestHistoryIndex();
-  const handle = requireDb();
-  const row = handle.query("SELECT row_json FROM requests WHERE request_id = ?").get(requestId) as
+  const row = await withRequestHistoryRead(handle => handle.query("SELECT row_json FROM requests WHERE request_id = ?").get(requestId) as
     | { row_json: string }
-    | undefined;
+    | undefined);
   return hydrateRow(row);
 }
 

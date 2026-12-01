@@ -30,6 +30,18 @@ const HYGIENE_BLOCK_RE = new RegExp(
   `^[ \\t]*${HYGIENE_BLOCK_START}[ \\t]*\\n([\\s\\S]*?)\\n[ \\t]*${HYGIENE_BLOCK_END}[ \\t]*$`,
   "m"
 );
+/**
+ * Whole-line delimiter matchers, the same shape HYGIENE_BLOCK_RE anchors on.
+ * A block is only read when each delimiter occurs on exactly one line: a
+ * changed filename can contain newlines, so an echoed path can add delimiter
+ * lines, and an ambiguous block must never be cut at the first one.
+ */
+const HYGIENE_BLOCK_START_LINE_RE = new RegExp(`^[ \\t]*${HYGIENE_BLOCK_START}[ \\t]*$`, "gm");
+const HYGIENE_BLOCK_END_LINE_RE = new RegExp(`^[ \\t]*${HYGIENE_BLOCK_END}[ \\t]*$`, "gm");
+
+function countDelimiterLines(text, pattern) {
+  return (text.match(pattern) ?? []).length;
+}
 
 function inlineCode(value) {
   const text = String(value);
@@ -39,6 +51,37 @@ function inlineCode(value) {
   );
   const delimiter = "`".repeat(longestBacktickRun + 1);
   return `${delimiter}${text}${delimiter}`;
+}
+
+/**
+ * Render contributor-supplied text (a changed path) on one line: control
+ * characters, including newlines, become `\uXXXX` escapes. Without this an
+ * echoed path could add whole lines, such as delimiter or record lines, to a
+ * bot comment.
+ */
+function escapeControlCharacters(value) {
+  return String(value).replace(
+    /[\u0000-\u001f\u007f\u2028\u2029]/g,
+    character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0")
+  );
+}
+
+/** The consolidated gate comment: written by the workflow bot, marker first. */
+function isGateComment(comment) {
+  return (
+    comment?.user?.login === "github-actions[bot]" &&
+    typeof comment.body === "string" &&
+    comment.body.startsWith(GATE_MARKER)
+  );
+}
+
+/** The standalone hygiene comment posted before a gate comment exists. */
+function isStandaloneHygieneComment(comment) {
+  return (
+    comment?.user?.login === "github-actions[bot]" &&
+    typeof comment.body === "string" &&
+    comment.body.startsWith(HYGIENE_MARKER)
+  );
 }
 
 function readinessChecklistLines(readiness) {
@@ -121,9 +164,17 @@ function buildGateCommentBody(state, opts) {
  * `null` when the comment has none. The gate rebuilds its body from scratch
  * every run, so without this round-trip a hygiene update from the separate
  * hygiene workflow would be silently dropped on the next gate write.
+ * An ambiguous block (a delimiter on more than one line) reads as `null`, so
+ * the gate drops it on rebuild instead of re-wrapping a truncated section.
  */
 function extractHygieneSection(body) {
   if (typeof body !== "string") return null;
+  if (
+    countDelimiterLines(body, HYGIENE_BLOCK_START_LINE_RE) !== 1 ||
+    countDelimiterLines(body, HYGIENE_BLOCK_END_LINE_RE) !== 1
+  ) {
+    return null;
+  }
   const match = body.match(HYGIENE_BLOCK_RE);
   if (!match) return null;
   return match[1]
@@ -150,11 +201,38 @@ function withHygieneSection(body, hygieneLines) {
   ].join("\n");
 
   if (HYGIENE_BLOCK_RE.test(base)) {
-    return base.replace(HYGIENE_BLOCK_RE, block);
+    // A callback, not a replacement string: echoed paths can contain $&, $1
+    // and similar tokens that a template would expand into extra lines.
+    return base.replace(HYGIENE_BLOCK_RE, () => block);
   }
 
   // No existing block: append one at the end.
   return `${base.replace(/\s+$/, "")}\n\n## Hygiene\n\n${block}\n`;
+}
+
+/**
+ * The text the hygiene workflow last wrote for this pull request: the hygiene
+ * block of the first bot comment that starts with GATE_MARKER, or the first
+ * bot comment that starts with HYGIENE_MARKER while that gate comment has no
+ * block yet (the gate never absorbs it). A marker elsewhere in a comment does
+ * not classify it. An ambiguous gate block yields `null`; later comments are
+ * never searched for a more convenient candidate.
+ */
+function authoritativeHygieneSection(comments) {
+  const list = comments ?? [];
+  const gate = list.find(isGateComment);
+  if (gate) {
+    const section = extractHygieneSection(gate.body);
+    if (section !== null) return section;
+    if (
+      countDelimiterLines(gate.body, HYGIENE_BLOCK_START_LINE_RE) > 0 ||
+      countDelimiterLines(gate.body, HYGIENE_BLOCK_END_LINE_RE) > 0
+    ) {
+      return null;
+    }
+  }
+  const standalone = list.find(isStandaloneHygieneComment);
+  return standalone ? standalone.body : null;
 }
 
 function descriptionFailureLines(reason) {
@@ -196,17 +274,7 @@ function buildFailureSections(failures, { pr, allowedBases, defaultBase }) {
       "",
       `This pull request currently targets ${inlineCode(pr.base.ref)}, but pull requests must target one of ${allowedBases.map(inlineCode).join(" or ")}.`,
       "",
-      `@${pr.user.login} Please retarget this PR to ${inlineCode(defaultBase)}. All contributions go to ${inlineCode(defaultBase)}; \`main\` receives only release promotions. See our [Contributing guide](https://lidge-jun.github.io/opencodex/contributing/) for details. Thanks! 🙏`
-    );
-  }
-
-  if (failures.some(failure => failure.code === "wrong_ancestry")) {
-    sections.push(
-      "⚠️ **Wrong branch ancestry**",
-      "",
-      `This pull request targets ${inlineCode(pr.base.ref)}, but its head appears to sit on the current ${inlineCode("main")} tip while being far behind ${inlineCode(pr.base.ref)}.`,
-      "",
-      `@${pr.user.login} Rebase onto the current ${inlineCode(pr.base.ref)} branch instead of opening from ${inlineCode("main")}. That keeps already-released commits out of the integration branch.`
+      `@${pr.user.login} Please retarget this PR to ${inlineCode(defaultBase)}. All contributions go to ${inlineCode(defaultBase)}. See our [Contributing guide](https://lidge-jun.github.io/opencodex/contributing/) for details. Thanks! 🙏`
     );
   }
 
@@ -244,9 +312,6 @@ function failureSummary(failures, { pr }) {
       if (failure.code === "wrong_base") {
         return `wrong base (${pr.base.ref})`;
       }
-      if (failure.code === "wrong_ancestry") {
-        return "wrong ancestry";
-      }
       if (failure.code === "bad_description") {
         return `bad description (${failure.reason})`;
       }
@@ -259,14 +324,10 @@ function failureSummary(failures, { pr }) {
 }
 
 /** The notice shown when the gate's own claim check disproves a ticked box. */
-function buildClaimCheckNotice(violations, liveHeadSha) {
+function buildClaimCheckNotice(violations, _liveHeadSha) {
   const lines = [];
   for (const code of violations) {
-    if (code === "ci_green") {
-      lines.push(
-        `GitHub CI is not green on the current head ${inlineCode(liveHeadSha.slice(0, 7))}; the **CI green** box has been unticked.`
-      );
-    } else if (code === "latest_dev") {
+    if (code === "latest_dev") {
       lines.push(
         `The PR is more than ${READINESS_LATEST_DEV_BEHIND_MAX} commits behind ${inlineCode("dev")}; the **latest dev** box has been unticked.`
       );
@@ -327,10 +388,14 @@ module.exports = {
   HYGIENE_BLOCK_START,
   HYGIENE_BLOCK_END,
   inlineCode,
+  escapeControlCharacters,
+  isGateComment,
+  isStandaloneHygieneComment,
   readinessChecklistLines,
   buildGateCommentBody,
   extractHygieneSection,
   withHygieneSection,
+  authoritativeHygieneSection,
   descriptionFailureLines,
   buildFailureSections,
   failureSummary,

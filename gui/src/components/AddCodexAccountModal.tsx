@@ -10,9 +10,11 @@ import { useAddCodexAccountOAuth } from "./use-add-codex-account-oauth";
 import type { CodexAccountMutationCompletion } from "../codex-account-mutation";
 
 export default function AddCodexAccountModal({
-  apiBase, onClose, onAdded, reauthAccountId,
+  apiBase, targetKey, onClose, onAdded, reauthAccountId,
 }: {
   apiBase: string;
+  /** Logical dashboard target; the OAuth flow belongs to it. */
+  targetKey?: string;
   onClose: () => void;
   onAdded: (completion: CodexAccountMutationCompletion) => void;
   reauthAccountId?: string;
@@ -22,7 +24,7 @@ export default function AddCodexAccountModal({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  const oauth = useAddCodexAccountOAuth({ apiBase, reauthAccountId, ui, dispatch, t });
+  const oauth = useAddCodexAccountOAuth({ apiBase, targetKey, reauthAccountId, ui, dispatch, t });
   const { manualCodeBusy, manualCodeWaiting, bindCallbacks, closeModal, startOAuth, submitManualCode } = oauth;
 
   useEffect(() => {
@@ -63,6 +65,7 @@ export default function AddCodexAccountModal({
             error={ui.error}
             onIdChange={value => dispatch({ type: "set-id", id: value })}
             onStartOAuth={() => { void startOAuth(ui.id); }}
+            onStartDeviceOAuth={() => { void startOAuth(ui.id, { device: true }); }}
             onClose={closeModal}
           />
         )}
@@ -70,6 +73,10 @@ export default function AddCodexAccountModal({
           <AddCodexAccountWaitingStep
             reauthAccountId={reauthAccountId}
             authUrl={ui.authUrl}
+            deviceCode={ui.deviceCode}
+            instructions={ui.instructions}
+            browserLaunch={ui.browserLaunch}
+            deviceOnly={ui.deviceOnly}
             manualCode={ui.manualCode}
             manualCodeBusy={manualCodeBusy}
             manualCodeWaiting={manualCodeWaiting}
@@ -77,6 +84,7 @@ export default function AddCodexAccountModal({
             statusTone={ui.statusTone}
             flowId={ui.flowId}
             error={ui.error}
+            onSwitchToDevice={() => { void startOAuth(ui.id, { device: true }); }}
             onManualCodeChange={value => dispatch({ type: "set-manual-code", manualCode: value })}
             onSubmitManualCode={() => { void submitManualCode(); }}
             onClose={closeModal}

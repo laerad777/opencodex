@@ -6,10 +6,12 @@ const {
   isPlaceholderOnlyValue,
   hasSubstantialStructuredContent,
 } = require(path.join(__dirname, "issue-quality.cjs"));
+// The readiness wording is derived from the threshold the gate enforces, so the
+// sentence in the box and the number it promises cannot drift apart (#4443).
+const { READINESS_LATEST_DEV_BEHIND_MAX } = require(
+  path.join(__dirname, "pr-quality-state.cjs")
+);
 
-const ANCESTRY_BEHIND_THRESHOLD = 20;
-/** Cap on ahead_by vs main so stale `dev` forks (many commits ahead of main) are not flagged. */
-const ANCESTRY_AHEAD_MAIN_MAX = 5;
 const MIN_SECTION_LEN = 40;
 const MIN_RICH_SECTIONS = 2;
 const UNSTRUCTURED_MIN_LEN = 120;
@@ -20,24 +22,55 @@ const REVIEW_READINESS_START = "<!-- pr-quality-readiness-checklist:start -->";
 const REVIEW_READINESS_END = "<!-- pr-quality-readiness-checklist:end -->";
 
 /**
+ * The latest-dev box, worded as the condition the gate actually enforces.
+ *
+ * `readinessClaimViolations` clears this claim while the head is at most
+ * `READINESS_LATEST_DEV_BEHIND_MAX` commits behind the base — but the box used
+ * to read "I pushed my PR to the latest dev commit", which asks for the exact
+ * tip. On a fast-moving `dev` that gap is a treadmill: an author who reads the
+ * box literally resyncs for unrelated commits, every resync moves the head,
+ * head-drift resets all four boxes, and the previous exact-head CI evidence is
+ * invalidated — without reducing merge risk, because the gate was already
+ * satisfied (#4443).
+ *
+ * Deriving the sentence from the constant is the point: the wording and the
+ * threshold cannot drift apart again, and raising or lowering the tolerance
+ * rewords the box in the same commit.
+ *
+ * Rewording is safe for open pull requests. `extractReviewReadiness` matches on
+ * box count and checked state, never on item text, and
+ * `appendReviewReadinessSection` is idempotent — a body that already carries the
+ * marker pair is returned untouched. Existing checklists keep their wording and
+ * their ticks; only newly appended ones use this sentence.
+ */
+function latestDevReadinessItem() {
+  return (
+    "I pushed my PR to a recent dev commit " +
+    `(at most ${READINESS_LATEST_DEV_BEHIND_MAX} behind; ` +
+    "a maintainer may still ask for the exact tip before merge)."
+  );
+}
+
+/**
  * The four self-attestation boxes a non-maintainer author must tick before the
  * gate lifts the draft. The final box is intentionally set off by a blank line
  * so the "ready" claim reads as the closing confirmation, not a fourth task.
  */
 const REVIEW_READINESS_ITEMS = [
-  "All CI tests are green on my local testing.",
-  "I pushed my PR to the latest dev commit.",
+  "Required local validation passed; commands, results, and any full-suite exception are documented.",
+  latestDevReadinessItem(),
   "I resolved all correct Codex and CodeRabbit findings.",
   "My PR is ready for review.",
 ];
 
 /**
  * Which checklist box each bot-verifiable claim maps to. The order must stay
- * in sync with REVIEW_READINESS_ITEMS: index 0 is the CI claim, index 1 is
- * the latest-dev claim, and index 2 is the Codex/CodeRabbit findings claim.
+ * in sync with REVIEW_READINESS_ITEMS: index 1 is the latest-dev claim and
+ * index 2 is the Codex/CodeRabbit findings claim. Index 0 (local CI) is an
+ * author attestation only — fork contributors cannot start repository CI — so
+ * the gate never disproves it; head-drift still resets every box.
  */
 const REVIEW_READINESS_CLAIM_INDEX = {
-  ci_green: 0,
   latest_dev: 1,
   review_findings: 2
 };
@@ -57,8 +90,8 @@ const PR_TEMPLATE_BOILERPLATE_LINES = new Set([
 
 /** Case-insensitive whole-word match for the GUI surface (repo convention: `gui/`). */
 const GUI_CUE_RE = /\bgui\b/i;
-/** HTML comments, which GitHub never renders. */
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+/** HTML comments, which GitHub never renders. An unclosed comment runs through EOF. */
+const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/g;
 /** Fenced code blocks (``` or ~~~) whose content GitHub does not render. */
 const FENCED_CODE_RE = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*(?=\n|$)/gm;
 /** Embedded markdown image (`![alt](url)`), as GitHub renders for dropped images. */
@@ -69,20 +102,6 @@ const MARKDOWN_REFERENCE_IMAGE_RE = /!\[([^\]]*)\]\[([^\]]*)\]/g;
 const MARKDOWN_REFERENCE_DEF_RE = /^\s*\[([^\]]+)\]:\s*\S+/gm;
 /** Embedded HTML image with a renderable `src` (`<img ... src="...">`). */
 const HTML_IMAGE_RE = /<img\b[^>]*\bsrc\s*=\s*(?:"[^"]+"|'[^']+'|[^\s>"']+)[^>]*>/i;
-
-function isWrongAncestry({
-  behindMain,
-  behindBase,
-  aheadMain = 0,
-  threshold = ANCESTRY_BEHIND_THRESHOLD,
-  aheadMainMax = ANCESTRY_AHEAD_MAIN_MAX,
-}) {
-  return (
-    behindMain === 0 &&
-    behindBase >= threshold &&
-    aheadMain <= aheadMainMax
-  );
-}
 
 function authorHasPushPermission(permission) {
   return permission === "admin" || permission === "maintain" || permission === "write";
@@ -146,7 +165,7 @@ function assessPrDescription(body) {
   const withoutTemplate = stripPrTemplateBoilerplate(withoutReadiness);
   const cleaned = clean(withoutTemplate);
   if (!cleaned) {
-    const strippedComments = withoutTemplate.replace(/<!--[\s\S]*?-->/g, "").trim();
+    const strippedComments = withoutTemplate.replace(HTML_COMMENT_RE, "").trim();
     if (!strippedComments) return { ok: false, reason: "empty" };
     if (isPlaceholderOnlyValue(strippedComments)) {
       return { ok: false, reason: "placeholder" };
@@ -244,7 +263,13 @@ function hasGuiOverride({ comments = [] }) {
  * fenced code blocks. Image syntax there is literal text, not evidence.
  */
 function stripNonRenderedRegions(body) {
-  return body.replace(HTML_COMMENT_RE, "").replace(FENCED_CODE_RE, "");
+  // Fenced code MUST be removed first. GFM treats fence contents as literal
+  // text, so a `<!--` inside a fence never opens an HTML comment. Stripping
+  // comments first let an unclosed comment-like literal in a code sample run
+  // through EOF and swallow the real body after it, which rejected valid
+  // descriptions: a GUI PR whose screenshot followed such an example lost its
+  // evidence, and an issue lost the sections it was validated on.
+  return body.replace(FENCED_CODE_RE, "").replace(HTML_COMMENT_RE, "");
 }
 
 /**
@@ -367,6 +392,24 @@ function appendReviewReadinessSection(body) {
   return `${body.trimEnd()}\n\n${section}\n`;
 }
 
+/** Read only the first label in a structurally valid managed four-box section. */
+function firstReviewReadinessItem(body) {
+  const readiness = extractReviewReadiness(body);
+  if (!readiness.present || readiness.total !== REVIEW_READINESS_ITEMS.length) return null;
+  const start = body.indexOf(REVIEW_READINESS_START) + REVIEW_READINESS_START.length;
+  const end = body.indexOf(REVIEW_READINESS_END);
+  return /^[ \t]*[-*][ \t]+\[[ xX]\][ \t]+([^\r\n]*?)[ \t]*\r?$/m
+    .exec(body.slice(start, end))?.[1] ?? null;
+}
+
+function reviewReadinessMigrationRequired(body) {
+  return firstReviewReadinessItem(body) === "All CI tests are green on my local testing.";
+}
+
+function reviewReadinessUsesCurrentPolicy(body) {
+  return firstReviewReadinessItem(body) === REVIEW_READINESS_ITEMS[0];
+}
+
 /**
  * Remove the bot-managed readiness section from a body. Used so the bot's own
  * checklist never counts as author-written description substance, and so a
@@ -468,12 +511,6 @@ function collectPrQualityFailures({
   allowedBases,
   title = "",
   body,
-  behindMain,
-  behindBase,
-  aheadMain = 0,
-  authorPermission,
-  permissionLookupFailed = false,
-  ancestryLookupFailed = false,
   /** True when baseRef is another open PR's head (stacked child). */
   stackedBase = false,
   /** Issue comments; a maintainer comment waives the GUI-screenshot gate. */
@@ -490,21 +527,6 @@ function collectPrQualityFailures({
   const wrongBase = !allowedBases.includes(baseRef) && !stackedBase;
   if (wrongBase) {
     failures.push({ code: "wrong_base" });
-  } else {
-    // Permission lookup fails closed (still evaluate ancestry). Compare API
-    // failures skip ancestry — zeros would falsely pass the #644 heuristic.
-    // Stacked children skip ancestry against the integration base; their parent
-    // PR is the temporary target.
-    const skipAncestry =
-      stackedBase ||
-      ancestryLookupFailed ||
-      (!permissionLookupFailed && authorHasPushPermission(authorPermission));
-    if (
-      !skipAncestry &&
-      isWrongAncestry({ behindMain, behindBase, aheadMain })
-    ) {
-      failures.push({ code: "wrong_ancestry" });
-    }
   }
 
   const desc = assessPrDescription(body);
@@ -527,12 +549,9 @@ function collectPrQualityFailures({
 }
 
 module.exports = {
-  ANCESTRY_BEHIND_THRESHOLD,
-  ANCESTRY_AHEAD_MAIN_MAX,
   REVIEW_READINESS_ITEMS,
   REVIEW_READINESS_START,
   REVIEW_READINESS_END,
-  isWrongAncestry,
   authorHasPushPermission,
   assessPrDescription,
   guiPathsChanged,
@@ -543,6 +562,8 @@ module.exports = {
   buildReviewReadinessSection,
   extractReviewReadiness,
   appendReviewReadinessSection,
+  reviewReadinessMigrationRequired,
+  reviewReadinessUsesCurrentPolicy,
   stripReviewReadinessSection,
   REVIEW_READINESS_CLAIM_INDEX,
   uncheckReviewReadinessBoxes,

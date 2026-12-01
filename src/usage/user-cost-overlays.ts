@@ -13,20 +13,28 @@
  * must not churn the version (see refreshUserCostOverlays). The configured
  * provider-name set is part of the change identity: adding or removing a
  * provider changes which names may collapse to a label base in the resolver,
- * so it bumps the version even when no overlay row changed.
+ * so it bumps the version even when no overlay row changed. Exact selectable
+ * Codex IDs and effective log labels also participate in that identity.
  *
  * Display-time estimation only — these rows never affect billing.
  */
-import type { OcxConfig, OcxProviderConfig, ProviderCostOverlay } from "../types";
-import { MAX_COST4_RATE, type ExpectedPriceOverlay } from "./expected-prices";
+import type { OcxConfig, OcxProviderConfig, ProviderCostOverlay, PromptLengthPricing } from "../types";
+import type { ExpectedPriceOverlay } from "./expected-prices";
+import { validCost4 } from "./user-cost-validation";
+import { isValidCreditPriceBound as isValidCreditPriceUsd } from "./credit-billing";
+export { COST4_RATE_KEYS, isValidCost4Rate, validCost4, isValidPromptLengthPricing } from "./user-cost-validation";
 import { redactSecretString } from "../lib/redact";
+import { isSelectableCodexPoolAccount, MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
+import { codexAccountLogLabel } from "../codex/account-label";
 
 const EMPTY: readonly ExpectedPriceOverlay[] = [];
 
 let active: readonly ExpectedPriceOverlay[] = EMPTY;
 let activeSignature = "";
 let activeConfigured = new Set<string>();
+let activeAccountProviders = codexAccountProviders([]);
 let version = 0;
+let creditPriceByProvider: ReadonlyMap<string, number> = new Map();
 let preservedDiskOnlyProviders: Record<string, OcxProviderConfig> | null = null;
 
 /**
@@ -52,6 +60,24 @@ const preservationOwnerStates = new Set<PreservationOwnerState>();
 
 function providerNames(config: OcxConfig): Set<string> {
   return new Set(Object.keys(config.providers ?? {}));
+}
+
+/** Exact config-owned identities only; aliases and generic OAuth stores are not authority. */
+function codexAccountProviders(accounts: OcxConfig["codexAccounts"]): Map<string, string> {
+  const identities = new Set(["main", MAIN_CODEX_ACCOUNT_ID]);
+  for (const account of accounts ?? []) {
+    if (!isSelectableCodexPoolAccount(account)) continue;
+    identities.add(account.id);
+    identities.add(codexAccountLogLabel(account));
+  }
+  const mapping = new Map<string, string>();
+  for (const identity of identities) {
+    mapping.set(identity, "openai");
+    for (const provider of ["openai", "chatgpt", "openai-multi"]) {
+      mapping.set(`${provider}-${identity}`, "openai");
+    }
+  }
+  return mapping;
 }
 
 /** Register one active live-config owner. Multiple server leases may share one config object. */
@@ -214,22 +240,13 @@ export function resetPreservedDiskOnlyProvidersForTests(): void {
   preservationOwnerStates.clear();
 }
 
-/** Exact four fields accepted for a user-configured cost tuple. */
-export const COST4_RATE_KEYS = ["input", "output", "cacheRead", "cacheWrite"] as const;
-
-/** Shared per-rate predicate used by config validation, display sanitization, and runtime lifting. */
-export function isValidCost4Rate(rate: unknown): rate is number {
-  return typeof rate === "number"
-    && Number.isFinite(rate)
-    && rate >= 0
-    && rate <= MAX_COST4_RATE;
-}
-
-/** True when `value` is a complete cost entry: all four rates are non-negative finite numbers. */
-function validCost4(value: unknown): value is ProviderCostOverlay {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const entry = value as Record<string, unknown>;
-  return COST4_RATE_KEYS.every(key => isValidCost4Rate(entry[key]));
+/** Copy a validated override; automatic is represented by absence. */
+export function copyPromptLengthPricing(policy: PromptLengthPricing): PromptLengthPricing | undefined {
+  if (policy.mode === "automatic") return undefined;
+  if (policy.mode !== "custom") return { mode: policy.mode };
+  const { input, output, cacheRead, cacheWrite } = policy.rates;
+  return { mode: "custom", thresholdTokens: policy.thresholdTokens, comparison: policy.comparison,
+    rates: { input, output, cacheRead, cacheWrite } };
 }
 
 /**
@@ -244,17 +261,21 @@ export function refreshUserCostOverlays(config: OcxConfig): void {
   commitPersistedProviderDeletions(config);
 
   const rows: ExpectedPriceOverlay[] = [];
+  const creditPrices = new Map<string, number>();
   const providers = config.providers;
   if (providers) {
     for (const [providerName, provider] of Object.entries(providers)) {
+      const creditPrice = provider?.creditPriceUsd;
+      if (isValidCreditPriceUsd(creditPrice)) creditPrices.set(providerName, creditPrice);
       const costs = provider?.modelCosts;
       if (!costs || typeof costs !== "object" || Array.isArray(costs)) continue;
       for (const [modelId, cost4] of Object.entries(costs)) {
         if (!modelId.trim() || !validCost4(cost4)) continue;
+        const policy = cost4.promptLengthPricing && copyPromptLengthPricing(cost4.promptLengthPricing);
         rows.push({
           provider: providerName,
           modelId,
-          // Copy ONLY the four validated rate fields: a hand-edited row may
+          // Copy only validated rates and policy: a hand-edited row may
           // carry extra properties (e.g. a misplaced apiKey) that must never
           // reach display estimates or /api/logs through the registry.
           cost4: {
@@ -263,6 +284,7 @@ export function refreshUserCostOverlays(config: OcxConfig): void {
             cacheRead: cost4.cacheRead,
             cacheWrite: cost4.cacheWrite,
           },
+          ...(policy ? { promptLengthPricing: policy } : {}),
           // Display provenance only: redact token-shaped provider/model ids so
           // the source string can never echo a pasted key. Matching still uses
           // the raw fields, and the change-detection signature below MUST keep
@@ -289,13 +311,25 @@ export function refreshUserCostOverlays(config: OcxConfig): void {
   // removing a provider (even one without an overlay) changes which names are
   // allowed to collapse to a label base, so the resolver memo and the
   // /api/usage summary cache must be invalidated on that change as well.
+  // Sort effective account identities so account order, aliases and plan
+  // metadata do not churn caches; add/remove/label changes still invalidate.
   const configuredNames = Object.keys(providers ?? {}).sort();
-  const signature = `${JSON.stringify(configuredNames)}\u0000${JSON.stringify(rows)}`;
+  const accountProviders = codexAccountProviders(config.codexAccounts);
+  const accountEntries = [...accountProviders].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const creditEntries = [...creditPrices].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const signature = `${JSON.stringify(configuredNames)}\u0000${JSON.stringify(rows)}\u0000${JSON.stringify(accountEntries)}\u0000${JSON.stringify(creditEntries)}`;
   if (signature === activeSignature) return;
   activeSignature = signature;
   active = rows;
+  creditPriceByProvider = new Map(creditEntries);
   activeConfigured = new Set(configuredNames);
+  activeAccountProviders = accountProviders;
   version++;
+}
+
+/** USD per provider credit, by configured provider name (`providers.<name>.creditPriceUsd`). */
+export function activeCreditPrices(): ReadonlyMap<string, number> {
+  return creditPriceByProvider;
 }
 
 /** Active user-configured overlay rows (stable identity until the next refresh). */
@@ -303,7 +337,7 @@ export function activeUserCostOverlays(): readonly ExpectedPriceOverlay[] {
   return active;
 }
 
-/** Monotonic version bumped on every refresh; used by the estimator memo key. */
+/** Monotonic version bumped on pricing-identity changes; used by the estimator memo key. */
 export function userCostOverlayVersion(): number {
   return version;
 }
@@ -311,4 +345,9 @@ export function userCostOverlayVersion(): number {
 /** Configured provider names from the last refresh (pricing-namespace identity). */
 export function activeConfiguredProviders(): ReadonlySet<string> {
   return activeConfigured;
+}
+
+/** Account pricing identities built at refresh, without reading credential stores. */
+export function activeAccountPricingProviders(): ReadonlyMap<string, string> {
+  return activeAccountProviders;
 }

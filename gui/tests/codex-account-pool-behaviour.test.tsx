@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import type { Root } from "react-dom/client";
+import { clearClientResourceStoresForTests } from "../src/client-resource";
 import { useCodexAccountPool, type CodexAccountPoolController } from "../src/hooks/useCodexAccountPool";
 
 /**
@@ -21,6 +22,7 @@ let root: Root | null = null;
 let calls: string[] = [];
 let originalFetch: typeof globalThis.fetch;
 let accounts: unknown[] = [];
+let usageAccounts: unknown[] = [];
 let threshold = 80;
 let nextAccountsResponseGate: Promise<void> | null = null;
 let pauseResponseActiveId: string | null = null;
@@ -29,6 +31,7 @@ let bulkResponseActiveId: string | null = null;
 let priorityResponseOk = true;
 let nextPriorityResponseGate: Promise<void> | null = null;
 let nextPauseResponseGate: Promise<void> | null = null;
+let pauseMutatesServer = true;
 let nextActiveResponseGate: Promise<void> | null = null;
 let nextActivePutGate: Promise<void> | null = null;
 let activePinned = false;
@@ -57,6 +60,7 @@ beforeEach(() => {
   priorityResponseOk = true;
   nextPriorityResponseGate = null;
   nextPauseResponseGate = null;
+  pauseMutatesServer = true;
   nextActiveResponseGate = null;
   nextActivePutGate = null;
   activePinned = false;
@@ -65,11 +69,15 @@ beforeEach(() => {
   activeGetId = null;
   deleteCatalogRefreshPending = false;
   accounts = [{ id: "a1", email: "account-one", isMain: true, paused: false, priority: 0, hasCredential: true, quota: null }];
+  usageAccounts = [];
   Object.defineProperty(globalThis, "fetch", {
     configurable: true,
     value: async (url: string, init?: RequestInit) => {
       const path = String(url).split("/api/")[1] ?? String(url);
       calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (path.startsWith("usage?")) {
+        return { ok: true, json: async () => ({ accounts: usageAccounts }) } as unknown as Response;
+      }
       if (path === "codex-auth/accounts/priority") {
         const gate = nextPriorityResponseGate;
         nextPriorityResponseGate = null;
@@ -86,17 +94,54 @@ beforeEach(() => {
         activePinnedAccountId = null;
         return { ok: true, json: async () => ({ ok: true, id: body.id, priority: stored }) } as unknown as Response;
       }
+      if (path === "codex-auth/auto-switch") {
+        const body = JSON.parse(String(init?.body)) as { id: string; threshold: number | null };
+        accounts = accounts.map(account => (
+          typeof account === "object" && account !== null && "id" in account
+            && (account.id === body.id || (body.id === "__main__" && "isMain" in account && account.isMain === true))
+            ? { ...account, autoSwitchThresholdOverride: body.threshold }
+            : account
+        ));
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            id: body.id,
+            autoSwitchThresholdOverride: body.threshold,
+            autoSwitchThreshold: body.threshold ?? threshold,
+          }),
+        } as unknown as Response;
+      }
+      if (path === "codex-auth/accounts/credits") {
+        const body = JSON.parse(String(init?.body)) as { id?: string; creditsAfterLimit?: boolean; all?: boolean };
+        if (typeof body.all === "boolean") {
+          const all = body.all;
+          accounts = accounts.map(account => (
+            typeof account === "object" && account !== null ? { ...account, creditsAfterLimit: all } : account
+          ));
+          return { ok: true, json: async () => ({ ok: true, all }) } as unknown as Response;
+        }
+        if (body.id === "a1") return { ok: false, json: async () => ({}) } as unknown as Response;
+        accounts = accounts.map(account => (
+          typeof account === "object" && account !== null && "id" in account && account.id === body.id
+            ? { ...account, creditsAfterLimit: body.creditsAfterLimit }
+            : account
+        ));
+        return { ok: true, json: async () => ({ ok: true, ...body }) } as unknown as Response;
+      }
       if (path === "codex-auth/accounts/pause") {
         const gate = nextPauseResponseGate;
         nextPauseResponseGate = null;
         if (gate) await gate;
         const body = JSON.parse(String(init?.body)) as { id: string; paused: boolean };
-        accounts = accounts.map(account => (
-          typeof account === "object" && account !== null && "id" in account
-            && (account.id === body.id || (body.id === "__main__" && "isMain" in account && account.isMain === true))
-            ? { ...account, paused: body.paused }
-            : account
-        ));
+        if (pauseMutatesServer) {
+          accounts = accounts.map(account => (
+            typeof account === "object" && account !== null && "id" in account
+              && (account.id === body.id || (body.id === "__main__" && "isMain" in account && account.isMain === true))
+              ? { ...account, paused: body.paused }
+              : account
+          ));
+        }
         if (body.paused && activePinnedAccountId === body.id) activePinnedAccountId = null;
         return { ok: true, json: async () => ({ activeCodexAccountId: pauseResponseActiveId }) } as unknown as Response;
       }
@@ -177,6 +222,7 @@ afterEach(async () => {
     root = null;
   }
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  clearClientResourceStoresForTests();
   for (const key of globals) {
     Object.defineProperty(globalThis, key, { configurable: true, value: previous[key] });
   }
@@ -190,7 +236,8 @@ afterEach(async () => {
 async function mountController(enabled = true) {
   const seen: { current: CodexAccountPoolController | null } = { current: null };
   function Probe() {
-    seen.current = useCodexAccountPool("", enabled);
+    const controller = useCodexAccountPool("", enabled);
+    useLayoutEffect(() => { seen.current = controller; }, [controller]);
     return null;
   }
   // Lazy import: see the note on the Root type import above.
@@ -203,12 +250,132 @@ async function mountController(enabled = true) {
   return seen;
 }
 
+/** Mounts the hook with a mutable apiBase so a target change keeps the same instance. */
+async function mountControllerAt(apiBase: string) {
+  const seen: { current: CodexAccountPoolController | null } = { current: null };
+  function Probe({ base }: { base: string }) {
+    const controller = useCodexAccountPool(base, true);
+    useLayoutEffect(() => { seen.current = controller; }, [controller]);
+    return null;
+  }
+  const { createRoot } = await import("react-dom/client");
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<Probe base={apiBase} />);
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  return {
+    seen,
+    rerender: async (base: string) => {
+      await act(async () => { root!.render(<Probe base={base} />); });
+    },
+  };
+}
+
+test("a switch accepted on the old target cannot set the new target's active account", async () => {
+  const { seen, rerender } = await mountControllerAt("/old");
+  let releaseSwitch!: () => void;
+  nextActivePutGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+  let pending!: Promise<unknown>;
+  await act(async () => { pending = seen.current!.switchAccount("a2"); await Promise.resolve(); });
+  // Hold the new target's read so its result cannot satisfy the assertion.
+  let releaseActive!: () => void;
+  nextActiveResponseGate = new Promise<void>(resolve => { releaseActive = resolve; });
+  await rerender("/new");
+  await act(async () => { releaseSwitch(); await pending; });
+  expect(seen.current!.activeId).not.toBe("a2");
+  expect(seen.current!.switchingId).toBeNull();
+  await act(async () => { releaseActive(); await new Promise(r => setTimeout(r, 10)); });
+});
+
+test("a pause accepted on the old target cannot mark the new target's account paused", async () => {
+  const { seen, rerender } = await mountControllerAt("/old");
+  // The server's own state must not change, so the assertion measures the client fence.
+  pauseMutatesServer = false;
+  let releasePause!: () => void;
+  nextPauseResponseGate = new Promise<void>(resolve => { releasePause = resolve; });
+  let pending!: Promise<unknown>;
+  await act(async () => { pending = seen.current!.setAccountPaused("a1", true); await Promise.resolve(); });
+  let releaseAccounts!: () => void;
+  nextAccountsResponseGate = new Promise<void>(resolve => { releaseAccounts = resolve; });
+  await rerender("/new");
+  await act(async () => { releaseAccounts(); await new Promise(r => setTimeout(r, 20)); });
+  expect(seen.current!.accounts.find(account => account.id === "a1")?.paused).toBe(false);
+  // Gate the completion's follow-up reload so it cannot mask a stale write.
+  let releaseFollowUp!: () => void;
+  nextAccountsResponseGate = new Promise<void>(resolve => { releaseFollowUp = resolve; });
+  await act(async () => { releasePause(); await pending; });
+  expect(seen.current!.accounts.find(account => account.id === "a1")?.paused).toBe(false);
+  expect(seen.current!.pauseUpdatingId).toBeNull();
+  await act(async () => { releaseFollowUp(); await new Promise(r => setTimeout(r, 10)); });
+});
+
 test("the controller loads once on mount", async () => {
   const seen = await mountController();
   expect(seen.current).not.toBeNull();
   expect(calls.filter(c => c.includes("codex-auth/accounts")).length).toBe(1);
   expect(seen.current!.accounts.length).toBe(1);
   expect(seen.current!.loadState).toBe("ready");
+});
+
+test("forced quota reads remain GET unless deferred validation is explicitly requested", async () => {
+  const seen = await mountController();
+  const originalTimeout = AbortSignal.timeout;
+  const deadlines: number[] = [];
+  AbortSignal.timeout = (ms: number) => {
+    deadlines.push(ms);
+    return new AbortController().signal;
+  };
+  try {
+    calls = [];
+    await act(async () => { await seen.current!.load(true); });
+    expect(calls).toContain("GET codex-auth/accounts?refresh=1");
+    expect(calls.some(call => call.startsWith("POST codex-auth/accounts"))).toBe(false);
+    expect(deadlines.at(-1)).toBe(20_000);
+    calls = [];
+    let finishValidation!: () => void;
+    nextAccountsResponseGate = new Promise<void>(resolve => { finishValidation = resolve; });
+    let validation!: Promise<boolean>;
+    await act(async () => { validation = seen.current!.load(true, { validatePending: true }); });
+    expect(calls).toContain("POST codex-auth/accounts/refresh");
+    expect(deadlines.at(-1)).toBeGreaterThan(8_000 + 2 * 30_000);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+    expect(calls.filter(call => call.includes("codex-auth/accounts"))).toEqual(["POST codex-auth/accounts/refresh"]);
+    await act(async () => { finishValidation(); expect(await validation).toBe(true); });
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});
+
+test("the controller joins 30-day usage to accounts by the displayed log label", async () => {
+  accounts = [
+    { id: "main", email: "main", isMain: true, paused: false, priority: 0, hasCredential: true, quota: null },
+    { id: "pool", email: "pool", logLabel: "pabc123", isMain: false, paused: false, priority: 0, hasCredential: true, quota: null },
+  ];
+  usageAccounts = [
+    { accountLogLabel: "main", totalTokens: 11, estimatedCostUsd: 0.01, usageCoverageRatio: 1 },
+    { accountLogLabel: "pabc123", totalTokens: 22, estimatedCostUsd: 0.02, usageCoverageRatio: 0.5 },
+    { accountLogLabel: "legacy-ambiguous", totalTokens: 999, estimatedCostUsd: 9, usageCoverageRatio: 1 },
+  ];
+
+  const seen = await mountController();
+  expect(seen.current!.accounts.map(account => ({
+    label: account.logLabel,
+    tokens: account.usage30d?.totalTokens,
+  }))).toEqual([
+    { label: "main", tokens: 11 },
+    { label: "pabc123", tokens: 22 },
+  ]);
+});
+
+test("account reloads do not refetch the independently polled usage summary", async () => {
+  const seen = await mountController();
+  expect(calls.filter(call => call.startsWith("GET usage?")).length).toBe(1);
+
+  await act(async () => { await seen.current!.load(); });
+
+  expect(calls.filter(call => call.startsWith("GET usage?")).length).toBe(1);
+  expect(calls.filter(call => call.includes("codex-auth/accounts")).length).toBe(2);
 });
 
 test("an inert controller issues no requests at all", async () => {
@@ -418,6 +585,64 @@ test("a confirmed selection-order save updates the row before the reload lands",
   expect(seen.current!.accounts.find(account => account.id === "a2")?.priority).toBe(2);
 });
 
+test("an account usage-threshold save updates the row and null restores inheritance", async () => {
+  accounts = [
+    { id: "a1", email: "main", isMain: true, paused: false, priority: 0, autoSwitchThresholdOverride: null, hasCredential: true, quota: null },
+    { id: "a2", email: "pool", isMain: false, paused: false, priority: 0, autoSwitchThresholdOverride: null, hasCredential: true, quota: null },
+  ];
+  const seen = await mountController();
+
+  await act(async () => {
+    expect(await seen.current!.setAccountAutoSwitchThreshold("a2", 60)).toEqual({ ok: true });
+  });
+  expect(calls).toContain("PUT codex-auth/auto-switch");
+  expect(seen.current!.accounts.find(account => account.id === "a2")?.autoSwitchThresholdOverride).toBe(60);
+  expect(seen.current!.autoSwitchUpdatingId).toBeNull();
+
+  await act(async () => {
+    expect(await seen.current!.setAccountAutoSwitchThreshold("a2", null)).toEqual({ ok: true });
+  });
+  expect(seen.current!.accounts.find(account => account.id === "a2")?.autoSwitchThresholdOverride).toBeNull();
+});
+
+test("a credits switch save updates the pool row and a refusal leaves it alone", async () => {
+  accounts = [
+    { id: "a1", email: "main", isMain: true, paused: false, priority: 0, hasCredential: true, quota: null },
+    { id: "a2", email: "pool", isMain: false, paused: false, priority: 0, creditsAfterLimit: true, hasCredential: true, quota: null },
+  ];
+  const seen = await mountController();
+
+  await act(async () => {
+    expect(await seen.current!.setAccountCreditsAfterLimit("a2", false)).toEqual({ ok: true });
+  });
+  expect(calls).toContain("PUT codex-auth/accounts/credits");
+  expect(seen.current!.accounts.find(account => account.id === "a2")?.creditsAfterLimit).toBe(false);
+  expect(seen.current!.creditsAfterLimitUpdatingId).toBeNull();
+
+  await act(async () => {
+    expect(await seen.current!.setAccountCreditsAfterLimit("a1", false)).toEqual({ ok: false, reason: "request" });
+  });
+  expect(seen.current!.accounts.find(account => account.id === "a1")?.creditsAfterLimit).toBeUndefined();
+});
+
+test("the global credits switch writes every row at once", async () => {
+  accounts = [
+    { id: "a1", email: "main", isMain: true, paused: false, priority: 0, hasCredential: true, quota: null },
+    { id: "a2", email: "pool", isMain: false, paused: false, priority: 0, hasCredential: true, quota: null },
+  ];
+  const seen = await mountController();
+
+  await act(async () => {
+    expect(await seen.current!.setAllCreditsAfterLimit(true)).toEqual({ ok: true });
+  });
+  expect(seen.current!.accounts.map(account => account.creditsAfterLimit)).toEqual([true, true]);
+  await act(async () => {
+    expect(await seen.current!.setAllCreditsAfterLimit(false)).toEqual({ ok: true });
+  });
+  expect(seen.current!.accounts.map(account => account.creditsAfterLimit)).toEqual([false, false]);
+  expect(seen.current!.creditsAfterLimitUpdatingId).toBeNull();
+});
+
 test("an accepted selection-order write clears the pin before reconciliation lands", async () => {
   activePinnedAccountId = "a1";
   const seen = await mountController();
@@ -494,6 +719,29 @@ test("an accepted manual switch moves the pin before reconciliation lands", asyn
     releaseActive();
     await new Promise((resolve) => setTimeout(resolve, 30));
   });
+});
+
+test("a post-switch read accepts a newer server-side active account", async () => {
+  accounts = [
+    { id: "a1", email: "main", isMain: true, paused: false, priority: 0, hasCredential: true, quota: null },
+    { id: "a2", email: "selected", isMain: false, paused: false, priority: 0, hasCredential: true, quota: null },
+    { id: "a3", email: "failover", isMain: false, paused: false, priority: 0, hasCredential: true, quota: null },
+  ];
+  const seen = await mountController();
+
+  // The PUT accepts a2, but routing legitimately moves to a3 before the
+  // reconciliation read. That fresh response must retire the optimistic marker.
+  activeGetId = "a3";
+  await act(async () => {
+    expect(await seen.current!.switchAccount("a2")).toEqual({ ok: true, activeId: "a2" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  });
+  // One mismatch may be the eventually-consistent response the optimistic marker
+  // exists to absorb.
+  expect(seen.current!.activeId).toBe("a2");
+
+  await act(async () => { await seen.current!.load(); });
+  expect(seen.current!.activeId).toBe("a3");
 });
 
 test("the main sentinel writes through to its distinct account row", async () => {
@@ -733,9 +981,11 @@ test("a first attempt that fails settles initialLoading instead of hanging on th
   Object.defineProperty(globalThis, "fetch", { configurable: true, value: failing });
 
   const seen: { current: CodexAccountPoolController | null } = { current: null };
+  // A fresh apiBase keeps this cold: the module-level last-good map is keyed by it.
+  const coldApiBase = `cold-${Date.now()}`;
   function Probe() {
-    // A fresh apiBase keeps this cold: the module-level last-good map is keyed by it.
-    seen.current = useCodexAccountPool(`cold-${Date.now()}`, true);
+    const controller = useCodexAccountPool(coldApiBase, true);
+    useLayoutEffect(() => { seen.current = controller; }, [controller]);
     return null;
   }
   const { createRoot } = await import("react-dom/client");

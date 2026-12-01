@@ -1,110 +1,96 @@
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { injectApprovedCodexProvider } from "./provider-routing";
+import { beginCodexWriteSection, cleanExternalProviderJournal, publishCodexArtifact, publishCodexConfigIfUnchanged } from "./inject/config-write-section";
+import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   atomicWriteFile,
   loadConfig,
   observeConfigGeneration,
   readConfigAdmissionSnapshot,
-  subagentDefaultSyncEffective,
-  websocketsEnabled,
+  withConfigMutationLockSync,
 } from "../config";
+import { assertCodexHomeOwner, codexHomeOwnerBlocksCompensation, CodexHomeOwnerRefusal, type CodexHomeOwnerRefusalReason } from "./codex-home-owner";
 import { CodexWriteLockSkipped, withCodexWriteLock } from "./codex-write-lock";
-import { shouldSyncCodexOnStart } from "./desired-state";
+import { ConfigWriteDestinationChanged, ConfigWriteLockRefusal, configWriteLockFailureMessage, acquireConfigWriteLock, CONFIG_WRITE_LOCK_WAIT_MS, releaseConfigWriteLock, type LockHandle } from "./config-write-lock";
+import {
+  localClientSkipMessage,
+  localClientSkipReason,
+  shouldSyncCodexOnStart,
+  type LocalClientSkipReason,
+} from "./desired-state";
+import { siblingOfLivePort, siblingSkipMessage } from "./sibling-start";
 import { resolveCodexHistoryTransition } from "./history-transition";
 import {
   buildInjectWitness,
   captureCodexPreImages,
   codexInjectLockOutcome,
   codexWriteCoordinationEligibility,
+  type CodexProfilePublish,
   CodexPartialWriteError,
   CodexWriteConflictError,
   DEFAULT_INJECT_LOCK_TIMEOUT_MS,
   recomputeInjectWitness,
+  recordCodexNativeTransactionProvenance,
   restoreCodexPreImages,
 } from "./inject-coordination";
 import { readIntegrationRecord } from "./integration-record";
 import { classifyNativeRoutedResidue } from "./native-residue";
-import { inspectNativeCodexOwnership } from "../integrations/native/ownership-preflight";
 import {
   resolveCodexCoordinatorDatabasePath,
   resolveEffectiveUserIdentity,
 } from "./user-identity";
 import {
+  JOURNAL_PATH, hasUnverifiedJournalBaseline,
   markJournalInjectedState,
+  journaledInjectedRootValues,
   removeJournal,
-  restoreJournalState,
   writeJournal,
 } from "./journal";
-import { withCatalogWriteSerialization } from "./catalog-write-serialization";
-import { restoreCodexCatalogWithPermit } from "./catalog/sync";
-import { syncCodexHistoryProvider, type CodexHistoryFailureReason } from "./history-provider";
+import { HISTORY_RELABEL_STANDS_DOWN } from "./history-provider";
+import { formatApplyHistoryFailure } from "./inject/history-failure";
+import { passiveCodexVersion } from "./inject/paginated-openai-compat";
 import {
-  describeHistoryJobFailure,
   deriveCodexHistoryOperation,
   resolveCodexHistoryJobTarget,
   runCodexHistoryJob,
   type CodexHistoryJobOutcome,
 } from "./history-job";
 import {
-  OCX_SECTION_MARKER,
+  REALTIME_WS_BASE_URL_KEY,
   hasInjectedCodexRouting,
   hasInjectedOpenaiBaseUrl,
-  isRootOpenaiBaseUrlLine,
-  providerTableStart,
-  providerTableString,
   rootTomlString,
-  tomlStringPattern,
 } from "./injected-marker";
 import {
   CODEX_CONFIG_PATH,
   CODEX_PROFILE_PATH,
-  DEFAULT_CATALOG_PATH,
   getCodexHome,
-  parseTomlString,
-  readRootTomlString,
-  resolveCodexConfigPath,
   tomlString,
 } from "./paths";
-import { resolveEffectiveProjectModelProvider } from "./project-config-warnings";
-import {
-  transformManagedSubagentDefaults,
-  type ManagedSubagentDefaults,
-} from "./subagent-defaults";
 import type { OcxConfig } from "../types";
+import {
+  configuredManagedSubagentDefaults,
+  remoteThreadListCompatibilityWarning,
+  standaloneCodexRoutingTarget,
+  validateCodexRoutingTarget,
+  type CodexRoutingTarget,
+} from "./inject/routing-target";
+import {
+  externalCodexModelProvider,
+} from "./inject/config-toml";
+import { prepareInjectedV1SurfaceReconcile } from "./inject/multi-agent-v2";
+import {
+  deriveCodexInjectionPlan,
+  type CodexInjectionPlanContext,
+  type CodexInjectionPlanOk,
+  readCodexProfileSource,
+} from "./inject/plan";
+
+export { effectiveLoopbackListenerPort, isLoopbackHostname, shouldInjectApiAuthHeader } from "./loopback-target";
 
 // Ownership predicates live in `./injected-marker` so `journal.ts` can reach them
 // without importing this module back. Re-exported for existing external callers.
 export { hasInjectedCodexRouting, hasInjectedOpenaiBaseUrl };
-
-export function externalCodexModelProvider(content: string): string | null {
-  const provider = resolveEffectiveProjectModelProvider(content).provider;
-  return provider && provider !== "openai" && provider !== "opencodex"
-    ? provider
-    : null;
-}
-
-export function currentExternalCodexModelProvider(): string | null {
-  if (!existsSync(CODEX_CONFIG_PATH)) return null;
-  return externalCodexModelProvider(readFileSync(CODEX_CONFIG_PATH, "utf8"));
-}
-
-/**
- * Detect the file's dominant line ending. Every transform in this module is LF-pure
- * (split("\n") + hard "\n" joins), so CRLF configs (Windows-edited config.toml) are
- * normalized to LF at the pipeline boundary and converted back on write — otherwise a
- * single inject would leave a mixed-EOL file.
- */
-export function dominantEol(content: string): "\r\n" | "\n" {
-  const crlf = (content.match(/\r\n/g) ?? []).length;
-  if (crlf === 0) return "\n";
-  const bareLf = (content.match(/\n/g) ?? []).length - crlf;
-  return crlf >= bareLf ? "\r\n" : "\n";
-}
-
-/** Normalize all line endings to `eol` (CRLF first collapsed to LF, then expanded). */
-export function applyEol(content: string, eol: "\r\n" | "\n"): string {
-  const lf = content.replace(/\r\n/g, "\n");
-  return eol === "\n" ? lf : lf.replace(/\n/g, "\r\n");
-}
 
 /**
  * Design B (2026-07-06): loopback installs no longer re-tag the provider. Instead of
@@ -129,510 +115,104 @@ export interface InjectCodexOptions {
    * caller that is willing to wait can raise it.
    */
   lockTimeoutMs?: number;
+  /**
+   * Validate the same config transformations and write-coordination eligibility without
+   * changing the journal, config, profile, catalog, cache, or history. Sync uses this before
+   * provider discovery so a deterministic config refusal cannot degrade an existing catalog.
+   */
+  validateOnly?: boolean;
+  /** Explicit remote routing target. Absence preserves byte-compatible standalone output. */
+  routingTarget?: CodexRoutingTarget;
+  journalOwner?: { kind: "process" } | { kind: "client"; apiKeyId: string };
+  /** Synchronous read-only client ownership guard, evaluated at the artifact commit boundary. */
+  beforeClientWrite?: () => void;
 }
 
-function configuredManagedSubagentDefaults(
-  config:
-    | Pick<
-        OcxConfig,
-        "injectionModel" | "injectionEffort" | "syncCodexSubagentDefaults"
-      >
-    | undefined,
-): ManagedSubagentDefaults | null {
-  if (!subagentDefaultSyncEffective(config ?? {})) return null;
-  return {
-    model: config!.injectionModel!.trim(),
-    ...(config!.injectionEffort?.trim()
-      ? { reasoningEffort: config!.injectionEffort.trim() }
-      : {}),
-  };
-}
-
-/**
- * The `[model_providers.opencodex]` TABLE only. A table is position-independent in TOML, so it is
- * safe to append at EOF. The bare root key `model_provider = "opencodex"` is NOT included here —
- * it must live at the document root (before any table header) and is set separately by
- * setRootModelProvider(). Appending the bare key at EOF was the original bug: it nested under
- * whatever `[table]` happened to be open last (e.g. `[plugins."chrome@openai-bundled"]`), so Codex
- * never saw a global model_provider and silently fell back to the `openai` (ChatGPT) provider.
- */
-/**
- * True only for hostnames that bind loopback ONLY. Wildcard binds ("0.0.0.0", "::") are NOT
- * loopback: they expose the proxy on every interface and therefore require the admission token.
- * Do not use `providerBaseHost` for this decision — it folds wildcards to 127.0.0.1 because it
- * answers "what address do I dial", which is a different question from "is this exposed".
- */
-export function isLoopbackHostname(hostname: string | undefined): boolean {
-  const normalized = (hostname ?? "127.0.0.1").trim().toLowerCase();
-  return (
-    normalized === "" ||
-    normalized === "localhost" ||
-    normalized === "127.0.0.1" ||
-    normalized === "::1" ||
-    normalized === "[::1]"
-  );
-}
-
-export function providerBaseHost(hostname: string | undefined): string {
-  const trimmed = (hostname ?? "127.0.0.1").trim();
-  const lower = trimmed.toLowerCase();
-  // Match what the server actually binds. Writing "localhost" while binding IPv4-only
-  // 127.0.0.1 breaks on Windows, where localhost commonly resolves to ::1 first.
-  if (lower === "::1" || lower === "[::1]") return "[::1]";
-  if (
-    isLoopbackHostname(trimmed) ||
-    trimmed === "0.0.0.0" ||
-    trimmed === "::" ||
-    trimmed === "[::]"
-  )
-    return "127.0.0.1";
-  if (trimmed.startsWith("[") && trimmed.endsWith("]")) return trimmed;
-  return trimmed.includes(":") ? `[${trimmed}]` : trimmed;
-}
-
-export function shouldInjectApiAuthHeader(
-  config: Pick<OcxConfig, "hostname" | "unauthenticatedLoopbackListener"> | undefined,
-): boolean {
-  // The unauthenticated loopback listener is a loopback bind, so it admits without a
-  // credential (#1102). Emitting the env header anyway would be worse than useless: the
-  // directly-spawned app-server this exists for has no OPENCODEX_API_AUTH_TOKEN in its
-  // environment, and Codex would send an empty header value.
-  if (config?.unauthenticatedLoopbackListener?.enabled) return false;
-  return !isLoopbackHostname(config?.hostname);
-}
-
-export function buildProviderTableBlock(
-  port: number,
-  supportsWebsockets = false,
-  includeApiAuthHeader = false,
-  hostname?: string,
-): string {
-  const host = providerBaseHost(hostname);
-  const lines = [
-    "",
-    OCX_SECTION_MARKER,
-    "[model_providers.opencodex]",
-    'name = "OpenCodex Proxy"',
-    `base_url = "http://${host}:${port}/v1"`,
-    'wire_api = "responses"',
-    "requires_openai_auth = true",
-  ];
-  if (includeApiAuthHeader) {
-    lines.push(
-      'env_http_headers = { "x-opencodex-api-key" = "OPENCODEX_API_AUTH_TOKEN" }',
-    );
-  }
-  if (supportsWebsockets) lines.push("supports_websockets = true");
-  return lines.join("\n") + "\n";
-}
-
-export function buildOpenaiBaseUrlLine(
-  port: number,
-  hostname?: string,
-): string {
-  return `openai_base_url = "http://${providerBaseHost(hostname)}:${port}/v1"`;
-}
-
-/**
- * Design B root-key injection: place `OCX_SECTION_MARKER` + `openai_base_url` at the document
- * ROOT (before the first table header). Idempotent: an existing marker-owned line is rewritten
- * in place. A user's OWN root `openai_base_url` (no marker above it) is respected — we keep it
- * and inject nothing, reporting `keptUserBaseUrl` so the caller can surface it.
- */
-export function setRootOpenaiBaseUrl(
-  content: string,
-  port: number,
-  hostname?: string,
-): { content: string; keptUserBaseUrl: boolean } {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const rootEnd = firstTable === -1 ? lines.length : firstTable;
-  const key = buildOpenaiBaseUrlLine(port, hostname);
-
-  for (let i = 0; i < rootEnd; i++) {
-    if (!isRootOpenaiBaseUrlLine(lines[i])) continue;
-    const markerOwned = i > 0 && lines[i - 1].includes(OCX_SECTION_MARKER);
-    if (!markerOwned) return { content, keptUserBaseUrl: true };
-    lines[i] = key;
-    return { content: lines.join("\n"), keptUserBaseUrl: false };
-  }
-
-  if (firstTable === -1) {
-    return {
-      content:
-        content.replace(/\n+$/, "") +
-        "\n" +
-        OCX_SECTION_MARKER +
-        "\n" +
-        key +
-        "\n",
-      keptUserBaseUrl: false,
-    };
-  }
-  let insertAt = firstTable;
-  while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt--;
-  lines.splice(insertAt, 0, OCX_SECTION_MARKER, key);
-  return { content: lines.join("\n"), keptUserBaseUrl: false };
-}
-
-/**
- * Remove the marker-owned root `openai_base_url` (marker line + the key line right after it).
- * A user's own root override (no marker) survives; an orphaned marker with no key line after
- * it is dropped too so repeated strip/inject cycles cannot accumulate marker comments.
- */
-export function stripInjectedOpenaiBaseUrl(content: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const rootEnd = firstTable === -1 ? lines.length : firstTable;
-  const drop = new Set<number>();
-  for (let i = 0; i < rootEnd; i++) {
-    if (!lines[i].includes(OCX_SECTION_MARKER)) continue;
-    if (i + 1 < rootEnd && isRootOpenaiBaseUrlLine(lines[i + 1])) {
-      drop.add(i);
-      drop.add(i + 1);
-    } else if (i + 1 >= rootEnd || lines[i + 1].trim() === "") {
-      drop.add(i); // orphaned marker at root
-    }
-  }
-  if (drop.size === 0) return content;
-  return lines.filter((_, i) => !drop.has(i)).join("\n");
-}
-
-export type CodexRoutingKind =
-  "native" | "opencodex-local" | "custom-local" | "custom-remote" | "unknown";
-
-type RoutingEndpointKind = "local" | "remote" | "unknown";
-
-function ipv4Octets(hostname: string): number[] | null {
-  const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (dotted) {
-    const octets = dotted.slice(1).map(Number);
-    return octets.some((octet) => octet > 255) ? null : octets;
-  }
-  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(hostname);
-  if (!mapped) return null;
-  const high = Number.parseInt(mapped[1], 16);
-  const low = Number.parseInt(mapped[2], 16);
-  return [high >>> 8, high & 0xff, low >>> 8, low & 0xff];
-}
-
-function classifyRoutingEndpoint(value: string): RoutingEndpointKind {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return "unknown";
-    const hostname = url.hostname
-      .toLowerCase()
-      .replace(/^\[|\]$/g, "")
-      .replace(/\.$/, "");
-    if (!hostname) return "unknown";
-    if (hostname === "localhost" || hostname.endsWith(".localhost"))
-      return "local";
-    if (hostname === "::" || hostname === "::1" || hostname === "0.0.0.0")
-      return "local";
-    const octets = ipv4Octets(hostname);
-    if (octets) {
-      if (octets.every((octet) => octet === 0)) return "local";
-      if (octets[0] === 127) return "local";
-      return "remote";
-    }
-    if (/^::ffff:/i.test(hostname)) return "unknown";
-    return "remote";
-  } catch {
-    return "unknown";
+function runClientWriteGuard(guard: InjectCodexOptions["beforeClientWrite"]): void {
+  const result: unknown = guard?.();
+  if (result !== null && (typeof result === "object" || typeof result === "function")
+    && typeof (result as { then?: unknown }).then === "function") {
+    // Reject async guards without leaving their eventual rejection unhandled.
+    void Promise.resolve(result).catch(() => {});
+    throw new Error("Connected client write guard must be synchronous");
   }
 }
 
-/** Classify actual routing dependency separately from opencodex ownership. */
-export function classifyCodexRouting(content: string): CodexRoutingKind {
-  const rootBaseUrl = rootTomlString(content, "openai_base_url");
-  if (rootBaseUrl) {
-    const endpoint = classifyRoutingEndpoint(rootBaseUrl);
-    if (endpoint === "unknown") return "unknown";
-    if (hasInjectedOpenaiBaseUrl(content)) return "opencodex-local";
-    return endpoint === "local" ? "custom-local" : "custom-remote";
-  }
-  const rootProvider = rootTomlString(content, "model_provider");
-  if (rootProvider) {
-    const providerTableExists =
-      providerTableStart(content.split("\n"), rootProvider) !== -1;
-    const providerBaseUrl = providerTableString(
-      content,
-      rootProvider,
-      "base_url",
-    );
-    if (providerBaseUrl) {
-      const endpoint = classifyRoutingEndpoint(providerBaseUrl);
-      if (endpoint === "unknown") return "unknown";
-      if (rootProvider === "opencodex") return "opencodex-local";
-      return endpoint === "local" ? "custom-local" : "custom-remote";
-    }
-    if (
-      rootProvider === "opencodex" ||
-      providerTableExists ||
-      rootProvider !== "openai"
-    )
-      return "unknown";
-  }
-  return "native";
-}
-
-/** Read-only probe used by status, doctor, and the dashboard. */
-export function isCodexRoutingInjected(): boolean {
-  const path = CODEX_CONFIG_PATH;
-  if (!existsSync(path)) return false;
-  try {
-    return hasInjectedCodexRouting(readFileSync(path, "utf8"));
-  } catch {
-    return false;
-  }
-}
-
-export function getCodexRoutingKind(): CodexRoutingKind {
-  const path = CODEX_CONFIG_PATH;
-  if (!existsSync(path)) return "native";
-  try {
-    return classifyCodexRouting(readFileSync(path, "utf8"));
-  } catch {
-    return "unknown";
-  }
-}
-
-/**
- * Strip every existing `model_provider` line that we must not duplicate: any line set to
- * "opencodex" (wherever it sits — including a previously mis-nested one under a table), plus any
- * ROOT-level model_provider (before the first table) of any value, since we override the global.
- * A `model_provider` legitimately inside a user table/profile with a non-opencodex value is left
- * untouched.
- */
-function stripExistingModelProvider(content: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const out: string[] = [];
-  lines.forEach((line, i) => {
-    if (/^\s*model_provider\s*=/.test(line)) {
-      const isOurs = /^\s*model_provider\s*=\s*"opencodex"\s*$/.test(line);
-      const isRoot = firstTable === -1 || i < firstTable;
-      if (isOurs || isRoot) return; // drop it
-    }
-    out.push(line);
-  });
-  return out.join("\n");
-}
-
-/**
- * Drop ROOT-level `model_context_window` overrides (keys before the first table header). Codex
- * treats this root key as a global override that wins over the per-model catalog values, so a stale
- * `model_context_window = 1000000` makes every model (e.g. gpt-5.5) report a 1M window. User-owned
- * compaction limits do not alter the advertised context window and must survive reinjection.
- */
-export function stripRootContextWindowOverrides(content: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  return lines
-    .filter((line, i) => {
-      const isRoot = firstTable === -1 || i < firstTable;
-      return !isRoot || !/^\s*model_context_window\s*=/.test(line);
-    })
-    .join("\n");
-}
-
-function stripRootRoutedModel(content: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  return lines
-    .filter((line, i) => {
-      const isRoot = firstTable === -1 || i < firstTable;
-      if (!isRoot) return true;
-      const m = line.match(/^\s*model\s*=\s*("(?:\\.|[^"])*"|'[^']*')\s*$/);
-      if (!m) return true;
-      const model = parseTomlString(m[1]);
-      return !model?.includes("/");
-    })
-    .join("\n");
-}
-
-/**
- * Insert `model_provider = "opencodex"` at the document ROOT — immediately before the first table
- * header (TOML root keys must precede all tables). If there are no tables, append it to the root body.
- */
-function setRootModelProvider(content: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const key = 'model_provider = "opencodex"';
-  if (firstTable === -1) {
-    return content.replace(/\n+$/, "") + "\n" + key + "\n";
-  }
-  let insertAt = firstTable;
-  while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt--;
-  lines.splice(insertAt, 0, key);
-  return lines.join("\n");
-}
-
-function readRootModelCatalogPath(content: string): string | null {
-  return readRootTomlString(content, "model_catalog_json");
-}
-
-function setRootModelCatalogPath(content: string, catalogPath: string): string {
-  const lines = content.split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const key = `model_catalog_json = ${tomlString(catalogPath)}`;
-  const rootEnd = firstTable === -1 ? lines.length : firstTable;
-  for (let i = 0; i < rootEnd; i++) {
-    const m = lines[i].match(
-      /^\s*model_catalog_json\s*=\s*("(?:\\.|[^"])*"|'[^']*')\s*$/,
-    );
-    if (!m) continue;
-    const existing = parseTomlString(m[1]);
-    if (isOpencodexCatalogPath(existing)) {
-      lines[i] = key;
-      return lines.join("\n");
-    }
-    return content;
-  }
-  if (firstTable === -1) {
-    return content.replace(/\n+$/, "") + "\n" + key + "\n";
-  }
-  let insertAt = firstTable;
-  while (insertAt > 0 && lines[insertAt - 1].trim() === "") insertAt--;
-  lines.splice(insertAt, 0, key);
-  return lines.join("\n");
-}
-
-function removeProfileSection(content: string): string {
-  const lines = content.split("\n");
-  const filtered: string[] = [];
-  let inProfile = false;
-  for (const line of lines) {
-    if (line.trim() === "[profiles.opencodex]") {
-      inProfile = true;
-      continue;
-    }
-    if (inProfile) {
-      if (/^\s*\[/.test(line) && line.trim() !== "[profiles.opencodex]") {
-        inProfile = false;
-        filtered.push(line);
-      }
-      continue;
-    }
-    filtered.push(line);
-  }
-  return (
-    filtered
-      .join("\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trimEnd() + "\n"
-  );
-}
-
-function normalizeServiceTier(content: string): string {
-  return content.replace(
-    /^(\s*service_tier\s*=\s*)["']priority["']\s*$/gm,
-    '$1"fast"',
-  );
-}
-
-function ensureFastModeFeature(content: string, fastMode?: boolean): string {
-  // Tri-state fast mode (see OcxConfig.fastMode): true forces `fast_mode = true`,
-  // false forces `fast_mode = false`, and undefined leaves the user's config
-  // untouched (no [features] table is added and an existing fast_mode line is
-  // preserved as-is). Table and key matching accept the valid TOML spellings
-  // `[features] # comment`, `["features"]` / `['features']`, and quoted keys.
-  const lines = content.split("\n");
-  const featuresHeader = /^\s*\[(["']?)\s*features\s*\1\]\s*(?:#.*)?$/;
-  const fastModeKey = /^\s*(?:"fast_mode"|'fast_mode'|fast_mode)\s*=/;
-  const featuresStart = lines.findIndex(line => featuresHeader.test(line));
-  if (featuresStart === -1) {
-    if (fastMode === undefined) return content;
-    return content.trimEnd() + "\n\n[features]\nfast_mode = " + (fastMode ? "true" : "false") + "\n";
-  }
-
-  const nextTable = lines.findIndex(
-    (line, index) => index > featuresStart && /^\s*\[/.test(line),
-  );
-  const featuresEnd = nextTable === -1 ? lines.length : nextTable;
-  for (let i = featuresStart + 1; i < featuresEnd; i++) {
-    if (fastModeKey.test(lines[i])) {
-      if (fastMode === undefined) return lines.join("\n");
-      lines[i] = lines[i].replace(/^(\s*)(?:"fast_mode"|'fast_mode'|fast_mode)\s*=.*$/, `$1fast_mode = ${fastMode ? "true" : "false"}`);
-      return lines.join("\n");
-    }
-  }
-
-  if (fastMode === undefined) return lines.join("\n");
-  let insertAt = featuresEnd;
-  while (insertAt > featuresStart + 1 && lines[insertAt - 1].trim() === "") insertAt--;
-  lines.splice(insertAt, 0, `fast_mode = ${fastMode ? "true" : "false"}`);
-  return lines.join("\n");
-}
-
-function isOpencodexCatalogPath(path: string): boolean {
-  return path.replace(/\\/g, "/").split("/").pop() === "opencodex-catalog.json";
-}
-
-function stripOpencodexCatalogPath(content: string): string {
-  return content
-    .split("\n")
-    .filter((line) => {
-      const m = line.match(
-        /^\s*model_catalog_json\s*=\s*("(?:\\.|[^"])*"|'[^']*')\s*$/,
-      );
-      return !m || !isOpencodexCatalogPath(parseTomlString(m[1]));
-    })
-    .join("\n");
-}
-
-export function buildProfileFile(port: number, catalogPath?: string | null, supportsWebsockets = false, includeApiAuthHeader = false, hostname?: string, fastMode?: boolean): string {
-  const host = providerBaseHost(hostname);
-  // Design B (loopback): the reference/fallback file documents the root override form.
-  // Non-loopback keeps the legacy provider-table shape (built-in provider cannot carry
-  // the x-opencodex-api-key env header).
-  if (!includeApiAuthHeader) {
-    const lines = [
-      "# OpenCodex proxy fallback config (Design B)",
-      `# Root override that points Codex's built-in openai provider at the proxy on ${host}:${port}.`,
-      "# Merge these root keys into ~/.codex/config.toml manually if auto-injection was removed.",
-      buildOpenaiBaseUrlLine(port, hostname),
-    ];
-    if (catalogPath) lines.push(`model_catalog_json = ${tomlString(catalogPath)}`);
-    if (fastMode !== undefined) lines.push("", "[features]", `fast_mode = ${fastMode ? "true" : "false"}`, "");
-    return lines.join("\n");
-  }
-  const lines = [
-    "# OpenCodex proxy profile — use with: codex --profile opencodex",
-    `# Routes all model requests through the opencodex proxy at ${host}:${port}`,
-    'model_provider = "opencodex"',
-  ];
-  if (catalogPath) lines.push(`model_catalog_json = ${tomlString(catalogPath)}`);
-  if (fastMode !== undefined) lines.push("", "[features]", `fast_mode = ${fastMode ? "true" : "false"}`);
-  lines.push(buildProviderTableBlock(port, supportsWebsockets, includeApiAuthHeader, hostname).trimEnd(), "");
-  return lines.join("\n");
-}
-
-export function chooseCatalogPathForInjection(
-  content: string,
-  requested?: string | null,
-): string | null {
-  if (requested !== undefined) return requested;
-
-  const existing = readRootModelCatalogPath(content);
-  if (existing) {
-    const resolved = resolveCodexConfigPath(existing);
-    if (!isOpencodexCatalogPath(resolved) || existsSync(resolved))
-      return existing;
-  }
-
-  return existsSync(DEFAULT_CATALOG_PATH) ? DEFAULT_CATALOG_PATH : null;
-}
 
 export interface CodexInjectResult {
+  ownershipRefusal?: CodexHomeOwnerRefusalReason;
   success: boolean;
   message: string;
+  /** False when injection intentionally preserves configuration owned by another provider. */
+  configApplied?: false;
+  /** True only after a successful configuration transaction changes config.toml bytes. */
+  configChanged?: boolean;
+  /**
+   * Structured read-only history preflight refusal; never parsed from display text.
+   *
+   * On the apply direction this reports that the conversation-history relabel unit stood
+   * down while the config was still written, so a caller must not read it as a failure.
+   * The restore and remove directions still refuse outright and say so in `message`.
+   */
+  historyPreflightFailureReason?: string;
   status?: "skipped";
-  skippedReason?: "desired_disabled" | "desired_enabled";
+  /** Busy write lock, emitted by `codexInjectLockOutcome` and undeclared here until #4809. */
+  retryable?: boolean;
+  /** `hub-gated` is the hub-role gate (#4236), distinct from the user's own OFF switch. */
+  skippedReason?: LocalClientSkipReason | "desired_enabled";
   nativeSubagentDefaultsWarning?: string;
 }
 
+class CodexHistoryPreflightRefusal extends Error {}
+
+/**
+ * A refusal raised inside the write boundary. The caller's catch has already
+ * restored the captured preimages — a landed v1-surface reconcile included —
+ * so the carried result is returned verbatim by the outer wrapper.
+ */
+class CodexInjectRefusal extends Error {
+  constructor(readonly result: CodexInjectResult) {
+    super(result.message);
+    this.name = "CodexInjectRefusal";
+  }
+}
+
+let historyArtifactStageForTests: ((stage: string) => void) | undefined;
+export function setHistoryArtifactStageForTests(hook: typeof historyArtifactStageForTests): void {
+  historyArtifactStageForTests = hook;
+}
+let beforeHistoryArtifactCommitForTests: ((kind: string) => void) | undefined;
+export function setBeforeHistoryArtifactCommitForTests(hook: typeof beforeHistoryArtifactCommitForTests): void {
+  beforeHistoryArtifactCommitForTests = hook;
+}
+let publishCurrentTxIdForTests: (() => string) | undefined;
+/** Test seam: supply a stale coordinator predecessor after the v1 toggle has run. */
+export function setInjectPublishCurrentTxIdForTests(hook: typeof publishCurrentTxIdForTests): void {
+  publishCurrentTxIdForTests = hook;
+}
+
 export async function injectCodexConfig(
+  port: number,
+  config?: OcxConfig,
+  options: InjectCodexOptions = {},
+): Promise<CodexInjectResult> {
+  // First, before the external-provider branch below removes the SHARED journal: a sibling owns
+  // none of this home's routing, not even the courtesy cleanup.
+  if (siblingOfLivePort() !== null) {
+    return { success: true, status: "skipped", skippedReason: "sibling", message: siblingSkipMessage() };
+  }
+  try { assertCodexHomeOwner(getCodexHome()); return await injectCodexConfigImpl(port, config, options); }
+  catch (error) {
+    if (error instanceof ConfigWriteDestinationChanged) return { success: false, retryable: false, message: error.message };
+    if (error instanceof ConfigWriteLockRefusal) return { success: false, retryable: error.retryable, message: error.message };
+    if (error instanceof CodexHomeOwnerRefusal) return { success: false, ownershipRefusal: error.reason, message: error.message };
+    if (error instanceof CodexHistoryPreflightRefusal) return { success: false, historyPreflightFailureReason: error.message, message: `Codex config injection refused: ${error.message}. Existing configuration and history were preserved.` };
+    if (error instanceof CodexInjectRefusal) return error.result;
+    throw error;
+  }
+}
+
+async function injectCodexConfigImpl(
   port: number,
   config?: OcxConfig,
   options: InjectCodexOptions = {},
@@ -646,21 +226,34 @@ export async function injectCodexConfig(
   //
   // The listener port is fixed in config, never OS-assigned, so this value survives restarts
   // and matches what an already-running app-server read at startup.
-  const loopback = config?.unauthenticatedLoopbackListener;
-  if (loopback?.enabled) port = loopback.port;
-  if (!existsSync(CODEX_CONFIG_PATH)) {
-    return {
-      success: false,
-      message: `Codex config not found at ${CODEX_CONFIG_PATH}. Is Codex installed?`,
-    };
+  let routingTarget: CodexRoutingTarget;
+  try {
+    routingTarget = options.routingTarget
+      ? validateCodexRoutingTarget(options.routingTarget)
+      : standaloneCodexRoutingTarget(port, config);
+  } catch (error) {
+    return { success: false, message: error instanceof Error ? error.message : "Invalid Codex routing target" };
   }
+  const missingConfig = !existsSync(CODEX_CONFIG_PATH)
+    ? missingCodexConfigAdmission()
+    : null;
+  if (missingConfig && !missingConfig.ok) return { success: false, message: missingConfig.message };
 
-  const rawContent = readFileSync(CODEX_CONFIG_PATH, "utf-8");
+  // An absent config.toml in an existing home is planned as an empty file. The file itself
+  // is created only inside the write boundary, after the pre-images are captured, so any
+  // later refusal or failure rolls it back to absent (issue 5422).
+  const rawContent = missingConfig ? "" : readFileSync(CODEX_CONFIG_PATH, "utf-8");
   const activeProvider = externalCodexModelProvider(rawContent);
   if (activeProvider) {
+    const approved = injectApprovedCodexProvider(activeProvider, routingTarget, options.beforeClientWrite ? () => runClientWriteGuard(options.beforeClientWrite) : undefined, options.validateOnly);
+    if (approved) {
+      return { success: true, configChanged: approved.configChanged, ...(options.validateOnly ? { configApplied: false as const } : {}), message: `Approved Codex provider ${tomlString(activeProvider)} routes through OpenCodex; provider identity and transport settings preserved.` };
+    }
     // A launcher may have journaled before the provider manager took ownership. Never let shutdown
     // replay that stale snapshot over externally managed config.
-    removeJournal();
+    if (!options.validateOnly) {
+      cleanExternalProviderJournal(options.beforeClientWrite ? () => runClientWriteGuard(options.beforeClientWrite) : undefined);
+    }
     const nativeSubagentDefaultsWarning = configuredManagedSubagentDefaults(
       config,
     )
@@ -668,144 +261,60 @@ export async function injectCodexConfig(
       : undefined;
     return {
       success: true,
+      configApplied: false,
       ...(nativeSubagentDefaultsWarning
         ? { nativeSubagentDefaultsWarning }
         : {}),
       message:
         `⚠️ Codex routing NOT injected: config.toml selects the external model_provider ${tomlString(activeProvider)}.\n` +
-        `  OpenCodex preserves external provider configuration so existing ${tomlString(activeProvider)} session history stays visible.\n` +
-        `  Configure that provider for Responses passthrough at http://${providerBaseHost(config?.hostname)}:${port}/v1` +
-        `${shouldInjectApiAuthHeader(config) ? ` with x-opencodex-api-key from OPENCODEX_API_AUTH_TOKEN` : ""}.\n` +
+        `  OpenCodex preserves external provider configuration so existing ${tomlString(activeProvider)} session history stays visible.\n  To authorize URL-only management, run ocx codex-provider allow ${tomlString(activeProvider)} and confirm.\n` +
+        `  Configure that provider for Responses passthrough at ${routingTarget.baseUrl}` +
+        `${routingTarget.requiresAdmissionToken ? ` with x-opencodex-api-key from ${routingTarget.tokenEnv}` : ""}.\n` +
         `  For direct injection, switch to the built-in openai provider, remove any user-owned root openai_base_url, and rerun 'ocx start'.`,
     };
   }
 
-  // Marker-owned native defaults are OpenCodex residue, never part of the
-  // user's journal baseline. Clean them before either snapshotting or adding a
-  // root routing key: inserting that key ahead of a marker-owned first table
-  // would otherwise separate the table marker from its header. Ambiguous
-  // markers fail closed without writing config, profile, or journal state.
-  const nativeDefaultsBaseline = transformManagedSubagentDefaults(
-    rawContent,
-    null,
-  );
-  if (!nativeDefaultsBaseline.ok) {
+  /*
+   * The v1-surface reconcile mutates config.toml through the native
+   * `codex features` transition, so it runs INSIDE the coordinated write
+   * boundary below — under the same lock and preimage as the artifact commit.
+   * Run here, a later ambiguous-baseline, journal, or lock refusal left
+   * config.toml changed while the rest of the injection failed, and a
+   * competing writer could land between the transition and the commit.
+   * Its dependencies are resolved now because the commit callback is
+   * synchronous and cannot await them there.
+   */
+  const v1Reconcile = await prepareInjectedV1SurfaceReconcile(config, options);
+
+  /*
+   * The plan against the admitted input. When the reconcile transitions the
+   * file under the lock, the committed bytes are re-derived from the
+   * post-transition input by reconcileAndDerivePlan. Admission compares the
+   * original candidate for stale input; publication fingerprints the rederived
+   * candidate so the transition describes the bytes actually committed.
+   */
+  const planContext: CodexInjectionPlanContext = {
+    config,
+    routingTarget,
+    catalogPathOption: options.catalogPath,
+    journalReadOnly: !!options.beforeClientWrite,
+    codexVersion: passiveCodexVersion(),
+  };
+  const admittedPlan = deriveCodexInjectionPlan(rawContent, planContext);
+  if (admittedPlan.kind === "refused") {
     return {
       success: false,
-      message:
-        `Codex config injection refused: existing OpenCodex-managed native sub-agent defaults are ambiguous: ${nativeDefaultsBaseline.error}. ` +
-        `No files were changed; inspect ${CODEX_CONFIG_PATH}.`,
+      ...(admittedPlan.historyPreflightFailureReason
+        ? { historyPreflightFailureReason: admittedPlan.historyPreflightFailureReason }
+        : {}),
+      message: admittedPlan.message,
     };
   }
-  const baselineContent = nativeDefaultsBaseline.content;
 
   /*
-   * The journal write used to happen HERE, before the transforms. It now happens
-   * inside the write lock further down, and the transforms were hoisted above it
-   * rather than the lock being narrowed to the three file writes.
-   *
-   * Why: the lock's witness hashes the CANDIDATE BYTES, and those are not final
-   * until `profileContent` and the EOL-applied `content` exist. Opening the lock
-   * before them would leave nothing to hash; keeping the journal outside the
-   * lock would leave the first artifact-creating write unserialized, which is
-   * the hole this edge exists to close.
-   *
-   * The move is safe because the region between here and the writes performs no
-   * filesystem mutation — its only touch is `existsSync` on the catalog paths
-   * (`chooseCatalogPathForInjection`) — and because `writeJournal` is called
-   * with `configContent`, so it snapshots the baseline it is handed rather than
-   * rereading `config.toml` underneath the transforms.
-   */
-  // EOL boundary: transforms below are LF-pure; preserve the file's dominant ending on write.
-  const eol = dominantEol(rawContent);
-  let content = applyEol(baselineContent, "\n");
-
-  // Idempotent clean-up of any prior injection: drop the provider table (marker-based) and every
-  // stray/mis-nested model_provider line, so re-injecting can't duplicate keys or leave the buggy
-  // table-nested key behind.
-  // Design B form FIRST: removeOcxSection also keys on the marker line, so a root-level
-  // marker + openai_base_url pair must be gone before it scans or it would swallow root keys.
-  content = stripInjectedOpenaiBaseUrl(content);
-  if (content.includes("[model_providers.opencodex]")) {
-    content = removeOcxSection(content);
-  }
-  content = removeProfileSection(content);
-  content = stripExistingModelProvider(content);
-  content = stripRootContextWindowOverrides(content);
-  content = normalizeServiceTier(content);
-  content = ensureFastModeFeature(content, config?.fastMode);
-
-  const catalogPath = chooseCatalogPathForInjection(
-    content,
-    options.catalogPath,
-  );
-  content = catalogPath
-    ? setRootModelCatalogPath(content, catalogPath)
-    : stripOpencodexCatalogPath(content);
-
-  const legacyMode = shouldInjectApiAuthHeader(config);
-  let keptUserBaseUrl = false;
-  if (legacyMode) {
-    // Legacy (non-loopback) injection: the built-in openai provider cannot carry the
-    // x-opencodex-api-key env header, so keep the opencodex provider table + root re-tag.
-    // 1) Root key BEFORE the first table header (must be a global, not nested under a table).
-    content = setRootModelProvider(content);
-    // 2) Provider table appended at EOF (position-independent).
-    content =
-      content.trimEnd() +
-      "\n" +
-      buildProviderTableBlock(
-        port,
-        websocketsEnabled(config ?? {}),
-        true,
-        config?.hostname,
-      );
-  } else {
-    // Design B (loopback): a single root override; codex keeps its native `openai` provider id
-    // so thread history is never remapped. Any legacy form was already stripped above.
-    content = stripInjectedOpenaiBaseUrl(content); // normalize before idempotent re-insert
-    const result = setRootOpenaiBaseUrl(content, port, config?.hostname);
-    content = result.content;
-    keptUserBaseUrl = result.keptUserBaseUrl;
-  }
-
-  const desiredSubagentDefaults = configuredManagedSubagentDefaults(config);
-  const routingOwnershipWarning =
-    keptUserBaseUrl && desiredSubagentDefaults
-      ? "Native Codex sub-agent defaults were not injected: a user-owned root openai_base_url prevents OpenCodex from managing active Codex routing."
-      : undefined;
-  const managedDefaults = transformManagedSubagentDefaults(
-    content,
-    keptUserBaseUrl ? null : desiredSubagentDefaults,
-  );
-  let nativeSubagentDefaultsWarning = routingOwnershipWarning;
-  let managedDefaultsMessage = routingOwnershipWarning
-    ? `  ⚠️ ${routingOwnershipWarning}\n`
-    : "";
-  if (managedDefaults.ok) {
-    content = managedDefaults.content;
-    if (desiredSubagentDefaults && managedDefaults.conflicts.length > 0) {
-      const keys = managedDefaults.conflicts
-        .map((conflict) => `agents.${conflict.key}`)
-        .join(", ");
-      nativeSubagentDefaultsWarning = `Native Codex sub-agent defaults were not injected: user-owned ${keys} preserved.`;
-      managedDefaultsMessage = `  ⚠️ ${nativeSubagentDefaultsWarning}\n`;
-    }
-  } else {
-    const action =
-      desiredSubagentDefaults && !keptUserBaseUrl
-        ? "were not injected"
-        : "could not be safely removed";
-    nativeSubagentDefaultsWarning = `Native Codex sub-agent defaults ${action}: ${managedDefaults.error}.`;
-    managedDefaultsMessage = `  ⚠️ ${nativeSubagentDefaultsWarning}\n`;
-  }
-
-  const profileContent = buildProfileFile(port, catalogPath, websocketsEnabled(config ?? {}), legacyMode, config?.hostname, config?.fastMode);
-  content = applyEol(content, eol);
-
-  /*
-   * The witness, built from the FINAL bytes. Everything it hashes is either the
-   * output about to be written or evidence that can be re-read under the lock;
+   * The admission witness hashes the planned bytes before the native toggle.
+   * Its evidence is re-read under the lock to reject stale input. Publication
+   * uses a separate witness after the toggle, if the plan was rederived;
    * ownership rides along as recorded context because it is not re-observed
    * there — see `write-coordination.ts`.
    */
@@ -817,13 +326,8 @@ export async function injectCodexConfig(
     observedGeneration.kind === "ready"
       ? { present: true, value: observedGeneration.generation.value }
       : { present: false, value: 0 };
-  const candidate = {
-    configBytes: content,
-    profileBytes: profileContent,
-    catalogPath,
-  };
   const witness = buildInjectWitness(
-    candidate,
+    admittedPlan.candidate,
     rawContent,
     persistedIdentity,
     generation,
@@ -867,14 +371,159 @@ export async function injectCodexConfig(
     };
   }
 
-  const applyNativeArtifacts = (): void => {
-    writeJournal({
-      currentStateIsNative: !hasInjectedCodexRouting(rawContent),
-      configContent: baselineContent,
-    });
-    atomicWriteFile(CODEX_CONFIG_PATH, content);
-    atomicWriteFile(CODEX_PROFILE_PATH, profileContent);
-    markJournalInjectedState(content, profileContent);
+  const journalBaselineIsNative = (nativeInput: string): boolean => {
+    // Value evidence survives an app rewrite that drops the ownership comments, including one that
+    // puts back an EARLIER injection's URL from the app's own copy of the file.
+    const ownsRoot = (key: Parameters<typeof journaledInjectedRootValues>[0]) => {
+      const value = rootTomlString(nativeInput, key);
+      return value !== null && journaledInjectedRootValues(key, { readOnly: true }).includes(value);
+    };
+    return !hasInjectedCodexRouting(nativeInput) && !ownsRoot("openai_base_url") && !ownsRoot(REALTIME_WS_BASE_URL_KEY);
+  };
+  const readCurrentProfile = readCodexProfileSource;
+  const unverifiedJournalMessage = "Codex configuration was not written: the journal has no verified baseline for the current config/profile. Current files and the journal were preserved.";
+  // When the reconcile will rewrite config.toml under the lock, the baseline it
+  // must be journaled against does not exist yet — this check runs inside the
+  // boundary on the post-transition plan instead. Otherwise the admitted bytes
+  // are final and the early refusal saves acquiring the lock just to say no.
+  if (v1Reconcile?.enabledAtPrepare !== true
+    && !journalBaselineIsNative(rawContent)
+    && hasUnverifiedJournalBaseline(admittedPlan.baselineContent, readCurrentProfile())) {
+    return {
+      success: false,
+      message: unverifiedJournalMessage,
+    };
+  }
+
+  if (options.validateOnly) {
+    return {
+      success: true,
+      ...(admittedPlan.historyRelabelRefusal ? { historyPreflightFailureReason: admittedPlan.historyRelabelRefusal } : {}),
+      message: "Codex config injection preflight passed; no files were changed.",
+    };
+  }
+
+  /*
+   * Re-observed inside the artifact transaction. A store that migrates to
+   * paginated history mid-write can retire the relabel unit while its
+   * already-admitted candidate leaves existing provider references resolvable.
+   */
+  const observeHistoryRefusalOrThrow = (plan: CodexInjectionPlanOk): string | null => {
+    if (plan.historyRelabelRefusal) return plan.historyRelabelRefusal;
+    const observed = plan.historyPreflight();
+    if (observed && observed !== HISTORY_RELABEL_STANDS_DOWN) throw new CodexHistoryPreflightRefusal(observed);
+    return observed;
+  };
+
+  /*
+   * The half of the injection that only exists inside the write boundary: the
+   * v1-surface reconcile first, then the plan re-derived from whatever bytes
+   * the transition left so the committed file cannot re-enable the flag the
+   * reconcile just turned off. Every refusal here is thrown as
+   * CodexInjectRefusal so the caller's catch restores the preimage — the flag
+   * flip included — before the result is reported.
+   */
+  const reconcileAndDerivePlan = (): { plan: CodexInjectionPlanOk; nativeInput: string } => {
+    assertCodexHomeOwner(getCodexHome());
+    /*
+     * Re-admission under the file lock: `rawContent` and `admittedPlan` were
+     * read before this section acquired it, so the file may have moved while
+     * the lock was being waited out — committing the stale plan would rename
+     * over bytes a competing writer landed. Refuse retryably; the next pass
+     * re-reads fresh bytes (the same witness check the coordinated path does).
+     */
+    if ((existsSync(CODEX_CONFIG_PATH) ? readFileSync(CODEX_CONFIG_PATH, "utf-8") : null)
+      !== (missingConfig ? null : rawContent)) {
+      throw new CodexInjectRefusal({
+        success: false,
+        retryable: true,
+        message: "Codex config injection refused: config.toml changed while the write lock was being acquired. Retry to inject on the latest bytes.",
+      });
+    }
+    // The profile carries unmanaged root keys from the bytes the plan read; a profile edit since then would be overwritten.
+    if (readCurrentProfile() !== admittedPlan.profileSource) throw new CodexInjectRefusal({ success: false, retryable: true, message: "Codex config injection refused: opencodex.config.toml changed while the write lock was being acquired. Retry to inject on the latest bytes." });
+    if (missingConfig) publishCodexArtifact(CODEX_CONFIG_PATH, heldConfigWriteLock, (_path, hooks) => { hooks.validateBeforeRename?.(CODEX_CONFIG_PATH); createEmptyCodexConfigInBoundary(); hooks.afterRename?.(CODEX_CONFIG_PATH); });
+    let nativeInput = rawContent;
+    let plan = admittedPlan;
+    if (v1Reconcile) {
+      const reconciled = v1Reconcile.run(heldConfigWriteLock);
+      if (!reconciled.ok) {
+        throw new CodexInjectRefusal({ success: false, message: reconciled.message, retryable: reconciled.retryable });
+      }
+      nativeInput = reconciled.content;
+      if (reconciled.content !== rawContent) {
+        const rederived = deriveCodexInjectionPlan(reconciled.content, planContext);
+        if (rederived.kind === "refused") {
+          throw new CodexInjectRefusal({
+            success: false,
+            ...(rederived.historyPreflightFailureReason
+              ? { historyPreflightFailureReason: rederived.historyPreflightFailureReason }
+              : {}),
+            message: rederived.message,
+          });
+        }
+        plan = rederived;
+      }
+      // Seam for the mutual-exclusion regression: the feature transition has
+      // landed and the artifact commit has not — the window a competing writer
+      // must be unable to enter.
+      historyArtifactStageForTests?.("after-v1-reconcile");
+    }
+    if (!journalBaselineIsNative(nativeInput)
+      && hasUnverifiedJournalBaseline(plan.baselineContent, readCurrentProfile())) {
+      throw new CodexInjectRefusal({ success: false, message: unverifiedJournalMessage });
+    }
+    return { plan, nativeInput };
+  };
+
+  const applyNativeArtifacts = (plan: CodexInjectionPlanOk, nativeInput: string): void => {
+    beforeHistoryArtifactCommitForTests?.(eligibility.kind);
+    plan.historyRelabelRefusal = observeHistoryRefusalOrThrow(plan);
+    historyArtifactStageForTests?.("after-preflight");
+    assertCodexHomeOwner(getCodexHome());
+    publishCodexArtifact(JOURNAL_PATH, heldConfigWriteLock, (_path, hooks) => writeJournal({
+      currentStateIsNative: journalBaselineIsNative(nativeInput),
+      configContent: plan.baselineContent,
+      owner: options.journalOwner,
+    }, hooks));
+    // A native snapshot may have been refreshed above. An older hashless routed snapshot
+    // must not gain the new injection's hash and later overwrite preserved user edits.
+    if (hasUnverifiedJournalBaseline(plan.baselineContent, readCurrentProfile())) throw new Error(unverifiedJournalMessage);
+    publishCodexConfigIfUnchanged(heldConfigWriteLock!, "inject", nativeInput, plan.content);
+    historyArtifactStageForTests?.("after-config");
+    assertCodexHomeOwner(getCodexHome());
+    profilePublish.published = plan.profileContent;
+    publishCodexArtifact(CODEX_PROFILE_PATH, heldConfigWriteLock, (path, hooks) => atomicWriteFile(path, plan.profileContent, undefined, hooks));
+    publishCodexArtifact(JOURNAL_PATH, heldConfigWriteLock, (_path, hooks) => markJournalInjectedState(plan.content, plan.profileContent, {
+      // A root override is ours whenever we wrote one and no user-owned value won. That is
+      // loopback Design B, the client-compaction form, and a table form that retained the
+      // root line for paginated history. Journaling it matters because the marker comment
+      // is not durable: the Codex app can reserialize config.toml and drop comments, and
+      // restore then has only the journaled value to distinguish our line from a user's.
+      // Other table forms record null.
+      injectedOpenaiBaseUrl: (plan.providerTableMode && !plan.keepRootOverrideAlongsideTable) || plan.keptUserBaseUrl
+        ? null
+        : rootTomlString(plan.content, "openai_base_url"),
+      // The sideband override is ours only when we wrote it this pass (never in legacy mode,
+      // never when the user owns either key).
+      injectedRealtimeWsBaseUrl: plan.providerTableMode || plan.keptUserBaseUrl || plan.keptUserRealtimeWsBaseUrl
+        ? null
+        : rootTomlString(plan.content, REALTIME_WS_BASE_URL_KEY),
+      // The web-search pair follows the sidecar's master switch, and it is the one root value we
+      // REPLACE rather than only add: the operator's own mode has to leave the file while the
+      // switch is off. Both halves are recorded here — the value we wrote (the marker comment is
+      // not durable) and the line we removed (so re-enabling the sidecar can return it).
+      injectedRootWebSearch: plan.injectedRootWebSearch,
+      replacedRootWebSearch: plan.replacedRootWebSearch,
+      injectedSubagentDefaults: plan.injectedSubagentDefaults,
+      // This is the catalog artifact selected for this injection, even when config.toml
+      // already points at that path and therefore needs no textual rewrite.
+      injectedCatalogPath: plan.catalogPath,
+      injectedCatalogBinding: plan.injectedCatalogBinding,
+    }, hooks));
+    historyArtifactStageForTests?.("after-artifacts");
+    // Detect migration throughout the artifact transaction, not just at entry.
+    plan.historyRelabelRefusal = observeHistoryRefusalOrThrow(plan);
   };
 
   /*
@@ -884,23 +533,95 @@ export async function injectCodexConfig(
    * legacy-uncoordinated home, which publishes no transition to resolve.
    */
   let transitionReceipt: { nativeGeneration: number; currentTxId: string } | undefined;
+  const profilePublish: CodexProfilePublish = {}; // rollback reverts only profile bytes this operation published
 
+  /*
+   * The file-level write lock every config.toml writer shares (see
+   * config-write-lock.ts). The injector takes it FIRST — before the SQLite N
+   * lock below — so the feature transition and the artifact commit can never
+   * be interleaved with a scalar edit, a remove/restore transform, or a
+   * prompt-layers commit. The reconcile consumes the same handle rather than
+   * re-acquiring the file it is already holding.
+   */
+  let heldConfigWriteLock: LockHandle | undefined;
+
+  /*
+   * The plan the committed write actually used: the admitted plan, or the
+   * re-derivation from the post-reconcile bytes when the feature transition
+   * rewrote config.toml under the lock. Every reader below the boundary takes
+   * this plan so the report describes the bytes that were committed.
+   */
+  let effectivePlan: CodexInjectionPlanOk = admittedPlan;
+
+  if (v1Reconcile && !await v1Reconcile.admit()) {
+    return { success: false, retryable: true, message: "Codex config injection refused: the CLI selection is busy. Retry after the CLI update finishes." };
+  }
+  try {
+  const configLock = await acquireConfigWriteLock(CODEX_CONFIG_PATH, {
+    timeoutMs: Math.min(options.lockTimeoutMs ?? CONFIG_WRITE_LOCK_WAIT_MS, CONFIG_WRITE_LOCK_WAIT_MS),
+  });
+  if (!configLock.ok) {
+    return {
+      success: false,
+      retryable: configLock.error === "locked",
+      message: configWriteLockFailureMessage(configLock),
+    };
+  }
+  heldConfigWriteLock = configLock.handle;
+  try {
+  beginCodexWriteSection(configLock.handle);
   if (eligibility.kind === "legacy-uncoordinated") {
-    // Unchanged behavior for homes the coordinator cannot yet adopt. Stated
-    // rather than implied: this is the boundary, and adoption is its own phase.
-    if (!shouldSyncCodexOnStart(loadConfig())) {
-      return {
-        success: true,
-        status: "skipped",
-        skippedReason: "desired_disabled",
-        message: "Codex integration is OFF; no Codex config, catalog, cache, or history was changed.",
-      };
-    }
-    applyNativeArtifacts();
+    const applyLegacy = (): CodexInjectResult | undefined => {
+      const legacyGateSnapshot = loadConfig();
+      if (!shouldSyncCodexOnStart(legacyGateSnapshot)) {
+        return {
+          success: true,
+          status: "skipped",
+          skippedReason: localClientSkipReason(legacyGateSnapshot),
+          message: localClientSkipMessage(
+            legacyGateSnapshot,
+            "Codex integration is OFF; no Codex config, catalog, cache, or history was changed.",
+            "No Codex config, catalog, cache, or history was changed.",
+          ),
+        };
+      }
+      runClientWriteGuard(options.beforeClientWrite);
+      assertCodexHomeOwner(getCodexHome());
+      /*
+       * One preimage covers the reconcile and the artifact commit together: a
+       * refusal after the feature transition hands back the exact bytes the
+       * home started with, flag included.
+       */
+      const preImages = captureCodexPreImages();
+      try {
+        const resolved = reconcileAndDerivePlan();
+        applyNativeArtifacts(resolved.plan, resolved.nativeInput);
+        effectivePlan = resolved.plan;
+      } catch (error) {
+        if (error instanceof ConfigWriteDestinationChanged || codexHomeOwnerBlocksCompensation(getCodexHome(), error)) throw error;
+        const restored = restoreCodexPreImages(preImages, heldConfigWriteLock, profilePublish);
+        if (!restored.complete) throw new CodexPartialWriteError(restored.unrestored);
+        throw error;
+      }
+      return undefined;
+    };
+    // Only connected guarded writes add C here. A concurrent disconnect claim
+    // either follows this commit or is observed by the guard before any write.
+    const skipped = options.beforeClientWrite
+      ? withConfigMutationLockSync(applyLegacy)
+      : applyLegacy();
+    if (skipped) return skipped;
   } else {
+    let coordinatedPreImages: ReturnType<typeof captureCodexPreImages> | undefined;
     const coordinated = await withCodexWriteLock(
       {
         timeoutMs: options.lockTimeoutMs ?? DEFAULT_INJECT_LOCK_TIMEOUT_MS,
+        ...(eligibility.kind === "adopt" ? { adoption: { direction: "apply" as const } } : {}),
+        onPostCallbackFailure: () => {
+          if (!coordinatedPreImages) throw new Error("Codex injection preimages were not captured.");
+          const restored = restoreCodexPreImages(coordinatedPreImages, heldConfigWriteLock, profilePublish);
+          if (!restored.complete) throw new CodexPartialWriteError(restored.unrestored);
+        },
         admitted: { authoritySnapshotId: witness.comparisonId },
         readAdmissionUnderLock: () => ({
           authoritySnapshotId: recomputeInjectWitness({
@@ -913,37 +634,17 @@ export async function injectCodexConfig(
         }),
       },
       (ctx) => {
-        if (!shouldSyncCodexOnStart(loadConfig())) {
-          throw new CodexWriteLockSkipped("desired_disabled");
+        const gateSnapshot = loadConfig();
+        if (!shouldSyncCodexOnStart(gateSnapshot)) {
+          // Carry WHY under the lock: "the hub does not write its own clients" and "the user
+          // turned Codex off" produce the same no-write and must not produce the same sentence.
+          throw new CodexWriteLockSkipped(localClientSkipReason(gateSnapshot));
         }
-        /*
-         * Publish BEFORE touching the filesystem. `assertPublished` runs after this
-         * callback returns and throws unless a transition was recorded, so writing
-         * first would replace every file and only then fail — with SQLite rolling
-         * back and the filesystem staying changed.
-         *
-         * `beginTransition` returns a conflict rather than throwing, so its result
-         * is checked here; ignoring it would reach the same failure by a slower
-         * route.
-         */
-        const published = ctx.coordinator.beginTransition(
-          {
-            nativeGeneration: ctx.expectation.nativeBefore,
-            currentTxId: ctx.currentTxId,
-          },
-          {
-            txId: ctx.expectation.txId,
-            direction: "apply",
-            authoritySnapshotId: ctx.admission.authoritySnapshotId,
-            nextRetryAt: new Date().toISOString(),
-          },
-        );
-        if (published.kind !== "updated") {
-          throw new CodexWriteConflictError(
-            `The Codex transition could not be published: ${published.kind}.`,
-          );
-        }
-
+        // N and C are held here. Reject stale client work before publishing a
+        // transition or capturing preimages; rejection must not compensate over
+        // a disconnect's restored files.
+        runClientWriteGuard(options.beforeClientWrite);
+        assertCodexHomeOwner(getCodexHome());
         /*
          * Exact pre-images, captured under the lock and used for compensation.
          *
@@ -952,14 +653,50 @@ export async function injectCodexConfig(
          * failure partway leaves earlier replacements in place. `restoreJournalState`
          * cannot be the undo — it restores whichever journal occupies the path,
          * which need not be the one this operation wrote.
+         *
+         * The capture precedes the v1-surface reconcile on purpose: one verified
+         * preimage covers the feature transition and the artifact commit, so a
+         * later refusal restores the flag the transition flipped along with the
+         * files the commit replaced.
          */
         const preImages = captureCodexPreImages();
+        coordinatedPreImages = preImages;
+        let resolved: { plan: CodexInjectionPlanOk; nativeInput: string };
         try {
-          applyNativeArtifacts();
+          resolved = reconcileAndDerivePlan();
+          // The admission id compared pre-toggle bytes. Once the native toggle
+          // has run, publish the rederived candidate and its actual input as the
+          // committed-byte witness before writing the remaining artifacts.
+          const committedWitness = buildInjectWitness(
+            resolved.plan.candidate,
+            resolved.nativeInput,
+            persistedIdentity,
+            generation,
+            witness.observedOwnership,
+          );
+          const published = ctx.coordinator.beginTransition(
+            {
+              nativeGeneration: ctx.expectation.nativeBefore,
+              currentTxId: publishCurrentTxIdForTests?.() ?? ctx.currentTxId,
+            },
+            {
+              txId: ctx.expectation.txId,
+              direction: "apply",
+              authoritySnapshotId: committedWitness.comparisonId,
+              nextRetryAt: new Date().toISOString(),
+            },
+          );
+          if (published.kind !== "updated") {
+            throw new CodexWriteConflictError(
+              `The Codex transition could not be published: ${published.kind}.`,
+            );
+          }
+          applyNativeArtifacts(resolved.plan, resolved.nativeInput);
         } catch (error) {
+          if (error instanceof ConfigWriteDestinationChanged || codexHomeOwnerBlocksCompensation(getCodexHome(), error)) throw error;
           // Compensate, then ALWAYS throw. Returning a partial result would let the
           // lock commit a row describing an apply that did not finish.
-          const restored = restoreCodexPreImages(preImages);
+          const restored = restoreCodexPreImages(preImages, heldConfigWriteLock, profilePublish);
           if (!restored.complete) {
             throw new CodexPartialWriteError(restored.unrestored);
           }
@@ -967,6 +704,8 @@ export async function injectCodexConfig(
         }
         return {
           kind: "applied" as const,
+          preImages,
+          plan: resolved.plan,
           /*
            * The receipt the terminal update matches on. The transition commits
            * when the callback returns, so this pair is what the post-job
@@ -984,11 +723,32 @@ export async function injectCodexConfig(
     if (coordinated.status !== "acquired") {
       return codexInjectLockOutcome(coordinated);
     }
+    effectivePlan = coordinated.value.plan;
+    recordCodexNativeTransactionProvenance(
+      coordinated.value.preImages,
+      coordinated.value.receipt.currentTxId,
+    );
     transitionReceipt = coordinated.value.receipt;
   }
+  } finally {
+    releaseConfigWriteLock(configLock.handle);
+    heldConfigWriteLock = undefined;
+  }
+  } finally {
+    v1Reconcile?.release();
+  }
+  // Both write paths have committed, including the coordinator's post-callback checks.
+  // Compare against the admitted original, not post-v1-reconcile input: the native
+  // feature transition is part of this transaction too. Refusals/rollbacks return
+  // above and must never publish this receipt. No filesystem reread after unlock.
+  const configChanged = Boolean(missingConfig) || effectivePlan.content !== rawContent;
   // Legacy mode still forward-tags history so re-tagged threads stay listable. Design B needs
   // the opposite: a one-time migration of previously re-tagged threads BACK to openai (restore
-  // machinery; cheap no-op when there is nothing to migrate).
+  // machinery; cheap no-op when there is nothing to migrate). The client-compaction opt-in keeps
+  // the root override alongside its table precisely so it does NOT have to touch history: an
+  // existing `openai`-tagged thread still reaches this proxy through the built-in entry. So it
+  // skips this unit, and future-only means what it says — no provider metadata is rewritten and
+  // no `ocx1:` payload is touched.
   // History runs in a Worker under H, not on this thread.
   //
   // The three surfaces it touches — the SQLite rows, the backup manifest, and the
@@ -996,15 +756,20 @@ export async function injectCodexConfig(
   // serialized one of them and an opposite-direction process could overtake
   // through the other two. The operation is derived from admitted intent here and
   // handed down fixed; the Worker never takes a direction from its caller.
-  const historyOutcome = await runCodexHistoryJob({
-    ...resolveCodexHistoryJobTarget(),
-    expectedDesiredEnabled: true,
-    operation: deriveCodexHistoryOperation({
-      direction: "apply",
-      resumeHistory: config?.syncResumeHistory !== false,
-      legacyMode,
-    }),
-  });
+  // A stood-down relabel unit spawns no Worker: the preflight it would run first has
+  // already refused, and the config half is committed either way.
+  historyArtifactStageForTests?.("before-history-worker");
+  const historyOutcome: CodexHistoryJobOutcome = effectivePlan.historyRelabelRefusal
+    ? { kind: "skipped" }
+    : await runCodexHistoryJob({
+      ...resolveCodexHistoryJobTarget(),
+      expectedDesiredEnabled: true,
+      operation: deriveCodexHistoryOperation({
+        direction: "apply",
+        resumeHistory: config?.syncResumeHistory !== false && !effectivePlan.keepRootOverrideAlongsideTable,
+        legacyMode: effectivePlan.providerTableMode,
+      }),
+    });
   // A blocked or failed unit is reported, not silently counted as zero work:
   // `failed` is what makes the caller's message say so.
   const history: { rows: number; files: number; failed?: true } =
@@ -1027,567 +792,95 @@ export async function injectCodexConfig(
     resolveCodexHistoryTransition(transitionReceipt, historyOutcome);
   }
 
-  const catalogMessage = catalogPath
-    ? `  Codex model catalog: ${catalogPath}\n`
+  const catalogMessage = effectivePlan.catalogPath
+    ? `  Codex model catalog: ${effectivePlan.catalogPath}\n`
     : `  Codex model catalog not injected because no opencodex catalog file exists yet.\n`;
+  const remoteHistoryMessage = remoteThreadListCompatibilityWarning(routingTarget);
   const ejected = (history as { ejectedRows?: number }).ejectedRows ?? 0;
   const migratedRows = (history.rows ?? 0) + ejected;
   const historyMessage =
-    config?.syncResumeHistory === false
+    effectivePlan.keepRootOverrideAlongsideTable
+      ? (effectivePlan.keptUserBaseUrl
+        ? `  Codex resume history: left unchanged; threads already tagged openai follow your configured root openai_base_url.\n`
+        : `  Codex resume history: left unchanged; existing threads keep reaching the proxy through the retained openai_base_url override.\n`)
+      : effectivePlan.historyRelabelRefusal
+      ? `  ⚠️ Codex resume history: left to Codex's native writer (${effectivePlan.historyRelabelRefusal}); existing threads keep the provider they are tagged with. Routing and the model catalog were still installed, so new threads reach the proxy.\n`
+      : config?.syncResumeHistory === false
       ? `  Codex resume history: left unchanged (syncResumeHistory=false).\n`
       : history.failed
-        ? formatApplyHistoryFailure(historyOutcome, legacyMode)
-        : legacyMode
+        ? formatApplyHistoryFailure(historyOutcome, effectivePlan.providerTableMode)
+        : effectivePlan.providerTableMode
           ? `  Codex resume history: ${history.rows} thread(s) made visible for opencodex; originals backed up for restore.\n`
           : migratedRows > 0
-            ? `  Codex resume history: ${migratedRows} legacy opencodex-tagged thread(s) migrated back to openai (one-time).\n`
-            : `  Codex resume history: untouched (threads keep their native openai tag).\n`;
-  // A user-owned root openai_base_url means we did NOT install routing — say so honestly
+            ? `  Codex resume history: restored original provider metadata for ${migratedRows} manifest-backed thread(s) (one-time).\n`
+            : `  Codex resume history: no backed-up metadata pending; untracked routed history left unchanged.\n`;
+  // A user-owned root openai_base_url means we did NOT install root routing — say so honestly
   // instead of claiming the proxy route is active (catalog/fast_mode were still written).
-  if (keptUserBaseUrl) {
+  //
+  // The client-compaction form writes a provider table as well, so "nothing was injected" would
+  // misdescribe the file it just produced: new threads do use the injected table. Report that
+  // mixed result on its own terms, and never tell the operator to delete a setting of theirs.
+  // Ownership alone says nothing about destination: their line may already target this proxy.
+  if (effectivePlan.keptUserBaseUrl && effectivePlan.keepRootOverrideAlongsideTable) {
     return {
       success: true,
-      ...(nativeSubagentDefaultsWarning
-        ? { nativeSubagentDefaultsWarning }
+      configChanged,
+      ...(effectivePlan.nativeSubagentDefaultsWarning ? { nativeSubagentDefaultsWarning: effectivePlan.nativeSubagentDefaultsWarning } : {}),
+      ...(effectivePlan.historyRelabelRefusal ? { historyPreflightFailureReason: effectivePlan.historyRelabelRefusal } : {}),
+      message:
+        `Injected opencodex as default provider into Codex config (client-side compaction mode; ChatGPT auth remains required).\n` +
+        `  Your root openai_base_url was left exactly as you set it, so opencodex did not add its own.\n` +
+        catalogMessage +
+        historyMessage +
+        remoteHistoryMessage +
+        effectivePlan.managedDefaultsMessage +
+        `  New threads use the injected opencodex provider and route through the proxy.\n` +
+        `  Threads already tagged openai resolve through Codex's built-in provider, which your root openai_base_url points at.\n` +
+        `  No root URL change is required to enable client-side compaction for new threads.\n` +
+        `  Fallback: codex --profile opencodex (same behavior)`,
+    };
+  }
+  if (effectivePlan.keptUserBaseUrl) {
+    return {
+      success: true,
+      configChanged,
+      ...(effectivePlan.nativeSubagentDefaultsWarning
+        ? { nativeSubagentDefaultsWarning: effectivePlan.nativeSubagentDefaultsWarning }
         : {}),
+      ...(effectivePlan.historyRelabelRefusal ? { historyPreflightFailureReason: effectivePlan.historyRelabelRefusal } : {}),
       message:
         `⚠️ Codex routing NOT injected: your config already sets a root openai_base_url, and opencodex never overwrites a user-owned override.\n` +
         catalogMessage +
         historyMessage +
-        managedDefaultsMessage +
+        effectivePlan.managedDefaultsMessage +
         `  To route plain codex through the proxy, remove your openai_base_url line from ~/.codex/config.toml and rerun 'ocx start'.\n` +
         `  Reference config: ${CODEX_PROFILE_PATH}`,
     };
   }
-  const headline = legacyMode
-    ? `Injected opencodex as default provider into Codex config.\n`
-    : `Pointed Codex's built-in openai provider at the opencodex proxy (openai_base_url).\n`;
+  const headline = routingTarget.desktopAuthless === true
+    ? `Injected opencodex as default provider into Codex config (authless Desktop mode: requires_openai_auth = false).\n`
+    : routingTarget.clientCompaction === true
+      ? `Injected opencodex as default provider into Codex config (client-side compaction mode; ChatGPT auth remains required).\n`
+    : effectivePlan.providerTableMode
+      ? `Injected opencodex as default provider into Codex config.\n`
+      : `Pointed Codex's built-in openai provider at the opencodex proxy (openai_base_url + realtime sideband override).\n`;
   return {
     success: true,
-    ...(nativeSubagentDefaultsWarning ? { nativeSubagentDefaultsWarning } : {}),
+    configChanged,
+    ...(effectivePlan.nativeSubagentDefaultsWarning ? { nativeSubagentDefaultsWarning: effectivePlan.nativeSubagentDefaultsWarning } : {}),
+    ...(effectivePlan.historyRelabelRefusal ? { historyPreflightFailureReason: effectivePlan.historyRelabelRefusal } : {}),
     message:
       headline +
       catalogMessage +
       historyMessage +
-      managedDefaultsMessage +
+      remoteHistoryMessage +
+      effectivePlan.managedDefaultsMessage +
       `  All models now route through opencodex proxy (like OpenRouter).\n` +
       `  OpenAI models (gpt-5.5, etc.) are passed through to OpenAI.\n` +
       `  Custom models route to their configured providers.\n` +
-      (legacyMode
+      (effectivePlan.providerTableMode
         ? `  Fallback: codex --profile opencodex (same behavior)`
         : `  Fallback reference: ${CODEX_PROFILE_PATH}`),
-  };
-}
-
-function removeOcxSection(content: string): string {
-  const lines = content.split("\n");
-  const filtered: string[] = [];
-  let inOcxSection = false;
-  for (const line of lines) {
-    if (
-      line.includes(OCX_SECTION_MARKER) ||
-      line.trim() === "[model_providers.opencodex]"
-    ) {
-      inOcxSection = true;
-      continue;
-    }
-    if (inOcxSection) {
-      // End the injected section at the next table header that ISN'T our own — exact match so a
-      // user's "[model_providers.opencodex_backup]" (or similar) is preserved, not swallowed.
-      if (
-        /^\s*\[/.test(line) &&
-        line.trim() !== "[model_providers.opencodex]"
-      ) {
-        inOcxSection = false;
-        filtered.push(line);
-      }
-      continue;
-    }
-    filtered.push(line);
-  }
-  return (
-    filtered
-      .join("\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trimEnd() + "\n"
-  );
-}
-
-interface StripOpencodexConfigResult {
-  content: string;
-  managedDefaultsError: string | null;
-}
-
-/**
- * Detailed form used by the on-disk restore path. A damaged ownership marker is
- * ambiguous: keep the associated value, but return the transform error so the
- * caller cannot report a complete restore.
- */
-function stripOpencodexConfigResult(
-  content: string,
-): StripOpencodexConfigResult {
-  let out = content;
-  const hadRootOcxProvider =
-    readRootTomlString(out, "model_provider") === "opencodex";
-  const hadInjectedBaseUrl = hasInjectedOpenaiBaseUrl(out);
-  out = stripInjectedOpenaiBaseUrl(out); // before removeOcxSection — it keys on the marker line too
-  if (out.includes("[model_providers.opencodex]")) {
-    out = removeOcxSection(out);
-  }
-  out = removeProfileSection(out);
-  // Regex (not exact-string) removal so compact `model_provider="opencodex"` is stripped too —
-  // must match the detection regex above, or a detected line could survive un-removed.
-  out = out
-    .split("\n")
-    .filter((l) => !/^\s*model_provider\s*=\s*"opencodex"\s*$/.test(l))
-    .join("\n");
-  // Routed root model ids (`model = "provider/slug"`) only make sense while the proxy serves
-  // them — strip on both the legacy re-tag form and the Design B injected-base-url form.
-  if (hadRootOcxProvider || hadInjectedBaseUrl) out = stripRootRoutedModel(out);
-  const managedDefaults = transformManagedSubagentDefaults(out, null);
-  if (managedDefaults.ok) out = managedDefaults.content;
-  out = stripOpencodexCatalogPath(out);
-  return {
-    content: out.replace(/\n{3,}/g, "\n\n").trimEnd() + "\n",
-    managedDefaultsError: !managedDefaults.ok ? managedDefaults.error : null,
-  };
-}
-
-/** Pure transform: strip the opencodex provider block + `model_provider = "opencodex"` lines. */
-export function stripOpencodexConfig(content: string): string {
-  return stripOpencodexConfigResult(content).content;
-}
-
-function hasOpencodexRouting(content: string): boolean {
-  return (
-    content.includes("[model_providers.opencodex]") ||
-    /^\s*model_provider\s*=\s*"opencodex"/m.test(content) ||
-    hasInjectedOpenaiBaseUrl(content)
-  );
-}
-
-export function removeCodexConfig(
-  options: { preserveProfile?: boolean } = {},
-): { success: boolean; message: string } {
-  if (!existsSync(CODEX_CONFIG_PATH)) {
-    if (!options.preserveProfile && existsSync(CODEX_PROFILE_PATH))
-      unlinkSync(CODEX_PROFILE_PATH);
-    return {
-      success: true,
-      message: `Codex config not found; no native restore was needed${options.preserveProfile ? "." : ", and the opencodex profile was removed if present."}`,
-    };
-  }
-  const rawContent = readFileSync(CODEX_CONFIG_PATH, "utf-8");
-  // Same EOL boundary as inject: strip in LF space, write back in the file's own ending.
-  // The unchanged fast path compares in LF space so an untouched file is never rewritten.
-  const eol = dominantEol(rawContent);
-  const content = applyEol(rawContent, "\n");
-  const had = hasOpencodexRouting(content);
-  const stripped = stripOpencodexConfigResult(content);
-  if (had || stripped.content !== content) {
-    atomicWriteFile(CODEX_CONFIG_PATH, applyEol(stripped.content, eol));
-  }
-  if (!options.preserveProfile && existsSync(CODEX_PROFILE_PATH))
-    unlinkSync(CODEX_PROFILE_PATH);
-  const removedMessage = had
-    ? `Removed opencodex routing from Codex config${options.preserveProfile ? "." : " + profile."}`
-    : "opencodex not present in Codex config.";
-  if (stripped.managedDefaultsError) {
-    const routingMessage = had
-      ? removedMessage
-      : "No opencodex routing was present in Codex config.";
-    return {
-      success: false,
-      message:
-        `${routingMessage} Native Codex sub-agent defaults could not be safely removed: ${stripped.managedDefaultsError}. ` +
-        "The ambiguous marker and adjacent value were preserved; inspect $CODEX_HOME/config.toml before using native Codex.",
-    };
-  }
-  return {
-    success: true,
-    message: removedMessage,
-  };
-}
-
-export type CodexRestoreArtifactState = "ok" | "skipped" | "failed";
-
-export interface CodexRestoreConfigResult {
-  state: CodexRestoreArtifactState;
-  changed: boolean;
-  action: "journal-restored" | "owned-fields-stripped" | "external-provider-preserved" | "failed";
-  message: string;
-}
-
-export interface CodexRestoreCatalogResult {
-  state: CodexRestoreArtifactState;
-  changed: boolean;
-  removed: number;
-  kept: number;
-  path: string | null;
-  message: string;
-}
-
-export interface CodexRestoreHistoryResult {
-  state: CodexRestoreArtifactState;
-  changed: boolean;
-  reason?: CodexHistoryFailureReason;
-  rows: number;
-  files: number;
-  ejectedRows: number;
-  message: string;
-}
-
-export interface CodexNativeRestoreResult {
-  success: boolean;
-  message: string;
-  externalProvider?: string;
-  artifacts: {
-    config: CodexRestoreConfigResult;
-    catalog: CodexRestoreCatalogResult;
-    history: CodexRestoreHistoryResult;
-  };
-}
-
-function failedHistoryRestore(reason?: CodexHistoryFailureReason, detail?: string): CodexRestoreHistoryResult {
-  return {
-    state: "failed",
-    changed: false,
-    ...(reason ? { reason } : {}),
-    rows: 0,
-    files: 0,
-    ejectedRows: 0,
-    message: reason === "permission"
-      ? "Codex resume history could NOT be restored because permission was denied."
-      : reason === "busy"
-        ? "Codex resume history could NOT be restored — the Codex app appears to be holding the history database."
-        : detail
-          ? `Codex resume history could NOT be restored: ${detail}`
-          : "Codex resume history could NOT be restored; the reason was not recorded. Run 'ocx doctor'.",
-  };
-}
-
-/**
- * Restore failure wording for a Worker outcome.
- *
- * Only a genuine busy result blames the Codex app. An unsafe-path refusal, an
- * unavailable coordinator database, a permission denial, or a dead/timed-out
- * worker is a different problem; the old collapse made every one of those read
- * as "the Codex app is holding the database" (issue #1191). `busy` and
- * `permission` keep the restore-specific sentence built by
- * `failedHistoryRestore`; every other reason reuses the single formatter so
- * the two modules cannot drift apart.
- */
-export function failedHistoryRestoreFromOutcome(
-  outcome: Extract<CodexHistoryJobOutcome, { kind: "blocked" | "failed" }>,
-): CodexRestoreHistoryResult {
-  if (outcome.kind === "blocked" && outcome.reason === "busy") return failedHistoryRestore("busy");
-  if (outcome.kind === "failed" && outcome.historyFailureReason === "busy") return failedHistoryRestore("busy");
-  if (outcome.kind === "failed" && outcome.historyFailureReason === "permission") {
-    return failedHistoryRestore("permission");
-  }
-  return failedHistoryRestore(undefined, describeHistoryJobFailure(outcome, "restore"));
-}
-
-function externalProviderRestoreResult(activeProvider: string): CodexNativeRestoreResult {
-  const message = `External Codex provider ${tomlString(activeProvider)} preserved; no native restore was needed.`;
-  return {
-    success: true,
-    message,
-    externalProvider: activeProvider,
-    artifacts: {
-      config: { state: "skipped", changed: false, action: "external-provider-preserved", message },
-      catalog: { state: "skipped", changed: false, removed: 0, kept: 0, path: null, message },
-      history: { state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0, message },
-    },
-  };
-}
-
-/** A foreign service claim is an authority boundary, including explicit CLI restore. */
-function foreignOwnershipRestoreRefusal(message: string): CodexNativeRestoreResult {
-  return {
-    success: false,
-    message: `Codex native restore refused: ${message}`,
-    artifacts: {
-      config: { state: "skipped", changed: false, action: "failed", message },
-      catalog: { state: "skipped", changed: false, removed: 0, kept: 0, path: null, message },
-      history: { state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0, message },
-    },
-  };
-}
-
-function desiredEnabledRestoreSkip(): CodexNativeRestoreResult {
-  const message = "Codex integration was re-enabled; native restore was skipped.";
-  return skippedRestoreEnvelope(true, message);
-}
-
-/**
- * A schema-complete all-skipped envelope for outcomes decided before any
- * restore machinery runs. Every `restore --json` path must stay shape-stable
- * with `CodexNativeRestoreResult`; consumers never special-case early exits.
- */
-export function skippedRestoreEnvelope(success: boolean, message: string): CodexNativeRestoreResult {
-  return {
-    success,
-    message,
-    artifacts: {
-      config: { state: "skipped", changed: false, action: "owned-fields-stripped", message },
-      catalog: { state: "skipped", changed: false, removed: 0, kept: 0, path: null, message },
-      history: { state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0, message },
-    },
-  };
-}
-
-/** The config/profile half of a native restore, reported as one artifact. */
-function restoreCodexConfigInline(): CodexRestoreConfigResult {
-  try {
-    const journal = restoreJournalState();
-    const restored = journal.configRestored
-      ? { success: true, message: "Codex config restored from opencodex journal." }
-      : removeCodexConfig({ preserveProfile: journal.profileRestored || journal.profileChanged });
-    return restored.success
-      ? {
-          state: "ok",
-          changed: journal.configRestored || journal.profileRestored || journal.profileChanged || restored.message.startsWith("Removed"),
-          action: journal.configRestored ? "journal-restored" : "owned-fields-stripped",
-          message: restored.message,
-        }
-      : { state: "failed", changed: false, action: "failed", message: restored.message };
-  } catch (error) {
-    return { state: "failed", changed: false, action: "failed", message: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-/** The catalog half, always inside its own K acquisition. */
-function restoreCodexCatalogArtifact(revalidateDesiredState: boolean): CodexRestoreCatalogResult {
-  const owningCodexHome = getCodexHome();
-  try {
-    const restored = withCatalogWriteSerialization(owningCodexHome, permit =>
-      revalidateDesiredState && shouldSyncCodexOnStart(loadConfig())
-        ? null
-        : restoreCodexCatalogWithPermit(permit, owningCodexHome));
-    return restored.kind === "completed" && restored.value !== null
-      ? { state: "ok", changed: restored.value.removed > 0, ...restored.value, message: "Codex catalog restored." }
-      : restored.kind === "completed"
-        ? {
-            state: "skipped", changed: false, removed: 0, kept: 0, path: null,
-            message: "Codex integration was re-enabled; native catalog restoration was skipped.",
-          }
-        : {
-            state: "failed", changed: false, removed: 0, kept: 0, path: DEFAULT_CATALOG_PATH,
-            message: `Codex catalog could not be restored: ${restored.reason}.`,
-          };
-  } catch (error) {
-    return {
-      state: "failed", changed: false, removed: 0, kept: 0, path: DEFAULT_CATALOG_PATH,
-      message: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
-/**
- * Restore native Codex, running history in a Worker under H.
- *
- * On a coordinated home the config/profile restore happens INSIDE the Codex
- * write lock, publishing a `remove` transition — the same serialization inject
- * uses. Without it, an older restore could overwrite a config a concurrent
- * enable had just written under the lock, and then honestly report success
- * while desired intent said ON. The desired-state re-read under the lock turns
- * that lost race into the discriminated `desired_enabled` skip.
- */
-export async function restoreNativeCodexAsync(
-  options: { revalidateDesiredState?: boolean } = {},
-): Promise<CodexNativeRestoreResult> {
-  const activeProvider = currentExternalCodexModelProvider();
-  if (activeProvider) {
-    // External-provider courtesy: only the stale journal is removed. The
-    // history worker must not launch — it would turn a read-mostly courtesy
-    // result into a history mutation on a home we do not own.
-    removeJournal();
-    return externalProviderRestoreResult(activeProvider);
-  }
-
-  // `restore` normally honours a human request even when an unrelated
-  // service-manager probe is unavailable. A recorded FOREIGN home is not an
-  // unrelated probe: it is positive evidence another installation owns these
-  // native artifacts, so do not create profile/claim locks before refusing.
-  if (options.revalidateDesiredState) {
-    const ownership = inspectNativeCodexOwnership();
-    if (ownership.ownership === "foreign") return foreignOwnershipRestoreRefusal(ownership.reason);
-  }
-
-  const eligibility = codexWriteCoordinationEligibility({
-    coordinatorPath: () =>
-      resolveCodexCoordinatorDatabasePath(resolveEffectiveUserIdentity(), getCodexHome()),
-    residue: () => classifyNativeRoutedResidue(),
-    integrationRecord: () => readIntegrationRecord(),
-  });
-
-  let config: CodexRestoreConfigResult;
-  let transitionReceipt: { nativeGeneration: number; currentTxId: string } | undefined;
-
-  if (eligibility.kind === "coordinated") {
-    // The restore has no candidate bytes to witness; freshness comes from the
-    // filesystem reads and the desired-state re-read performed under the lock.
-    const witness = { authoritySnapshotId: "codex-native-restore" };
-    const coordinated = await withCodexWriteLock(
-      {
-        timeoutMs: DEFAULT_INJECT_LOCK_TIMEOUT_MS,
-        admitted: witness,
-        readAdmissionUnderLock: () => witness,
-      },
-      (ctx) => {
-        if (options.revalidateDesiredState && shouldSyncCodexOnStart(loadConfig())) {
-          throw new CodexWriteLockSkipped("desired_enabled");
-        }
-        const published = ctx.coordinator.beginTransition(
-          {
-            nativeGeneration: ctx.expectation.nativeBefore,
-            currentTxId: ctx.currentTxId,
-          },
-          {
-            txId: ctx.expectation.txId,
-            direction: "remove",
-            authoritySnapshotId: ctx.admission.authoritySnapshotId,
-            nextRetryAt: new Date().toISOString(),
-          },
-        );
-        if (published.kind !== "updated") {
-          throw new CodexWriteConflictError(
-            `The Codex transition could not be published: ${published.kind}.`,
-          );
-        }
-        const preImages = captureCodexPreImages();
-        let restored: CodexRestoreConfigResult;
-        try {
-          restored = restoreCodexConfigInline();
-        } catch (error) {
-          const compensated = restoreCodexPreImages(preImages);
-          if (!compensated.complete) throw new CodexPartialWriteError(compensated.unrestored);
-          throw error;
-        }
-        return {
-          config: restored,
-          receipt: {
-            nativeGeneration: ctx.expectation.nativeAfter,
-            currentTxId: ctx.expectation.txId,
-          },
-        };
-      },
-    );
-    if (coordinated.status === "skipped") return desiredEnabledRestoreSkip();
-    if (coordinated.status !== "acquired") {
-      config = {
-        state: "failed",
-        changed: false,
-        action: "failed",
-        message: coordinated.status === "busy"
-          ? `Another process is writing Codex configuration right now (waited ${coordinated.waitedMs}ms). Retry shortly.`
-          : `Codex configuration was not restored: ${coordinated.message}`,
-      };
-    } else {
-      config = coordinated.value.config;
-      transitionReceipt = coordinated.value.receipt;
-    }
-  } else {
-    // Legacy-uncoordinated (or unresolvable) homes keep the unserialized path
-    // they have always had; restore is the escape hatch and must not strand
-    // them. The plain re-read still honors an intervening re-enable.
-    if (options.revalidateDesiredState && shouldSyncCodexOnStart(loadConfig())) {
-      return desiredEnabledRestoreSkip();
-    }
-    config = restoreCodexConfigInline();
-  }
-
-  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true);
-  const outcome = await runCodexHistoryJob({
-    ...resolveCodexHistoryJobTarget(),
-    ...(options.revalidateDesiredState ? { expectedDesiredEnabled: false } : {}),
-    operation: deriveCodexHistoryOperation({ direction: "restore", resumeHistory: true, legacyMode: false }),
-  });
-  if (transitionReceipt) {
-    resolveCodexHistoryTransition(transitionReceipt, outcome);
-  }
-  const history: CodexRestoreHistoryResult = outcome.kind === "converged"
-    ? {
-        state: "ok", changed: outcome.rows > 0, rows: outcome.rows, files: outcome.files, ejectedRows: 0,
-        message: outcome.rows > 0
-          ? `Resume history restored from opencodex backup (${outcome.rows} thread(s)).`
-          : "Codex resume history was already native.",
-      }
-    : outcome.kind === "skipped"
-      ? { state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0, message: "Codex resume history was skipped." }
-      : outcome.kind === "blocked" && (outcome.reason === "desired_disabled" || outcome.reason === "desired_enabled")
-        ? {
-            state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0,
-            message: outcome.reason === "desired_disabled"
-              ? "Codex integration was disabled; history restoration was skipped."
-              : "Codex integration was enabled; history restoration was skipped.",
-          }
-      : outcome.kind === "blocked" || outcome.kind === "failed"
-        ? failedHistoryRestoreFromOutcome(outcome)
-        : failedHistoryRestore();
-  const base = catalog.removed > 0
-    ? `${config.message} Catalog restored to ${catalog.kept} native model(s) (dropped ${catalog.removed} proxy-routed).`
-    : config.message;
-  const success = config.state !== "failed"
-    && catalog.state !== "failed"
-    && history.state !== "failed";
-  return {
-    success,
-    message: `${base}${history.state === "failed" ? ` ⚠️ ${history.message}` : ""}`,
-    artifacts: { config, catalog, history },
-  };
-}
-
-export function restoreNativeCodex(options: { skipHistory?: boolean; revalidateDesiredState?: boolean } = {}): CodexNativeRestoreResult {
-  const activeProvider = currentExternalCodexModelProvider();
-  if (activeProvider) {
-    removeJournal();
-    return externalProviderRestoreResult(activeProvider);
-  }
-  if (options.revalidateDesiredState && shouldSyncCodexOnStart(loadConfig())) {
-    return desiredEnabledRestoreSkip();
-  }
-  const config = restoreCodexConfigInline();
-  const catalog = restoreCodexCatalogArtifact(options.revalidateDesiredState === true);
-  // Design B (loopback) steady state: threads are already tagged openai, so prove the
-  // no-op with a readonly probe instead of write-opening a DB the Codex app may hold
-  // (Windows: WAL writer lock -> seconds of stalling + a false warning on every stop).
-  // Legacy (non-loopback) installs keep the unconditional write-open restore.
-  let skipWhenProvablyNoop = false;
-  try {
-    skipWhenProvablyNoop = !shouldInjectApiAuthHeader(loadConfig());
-  } catch {
-    /* unreadable config: keep the conservative write-open restore */
-  }
-  // `skipHistory` is how the async wrapper takes this work for itself: the
-  // native files come down here, and history runs in the Worker under H.
-  const rawHistory = options.skipHistory
-    ? { rows: 0, files: 0 }
-    : syncCodexHistoryProvider("openai", undefined, undefined, {
-        skipWhenProvablyNoop,
-      });
-  const history: CodexRestoreHistoryResult = options.skipHistory
-    ? { state: "skipped", changed: false, rows: 0, files: 0, ejectedRows: 0, message: "History restoration runs asynchronously." }
-    : rawHistory.failed
-      ? failedHistoryRestore(rawHistory.failureReason)
-      : {
-          state: "ok",
-          changed: rawHistory.rows > 0 || (rawHistory.ejectedRows ?? 0) > 0,
-          rows: rawHistory.rows,
-          files: rawHistory.files,
-          ejectedRows: rawHistory.ejectedRows ?? 0,
-          message: rawHistory.rows > 0
-            ? `Resume history restored from opencodex backup (${rawHistory.rows} thread(s)).`
-            : "Codex resume history was already native.",
-        };
-  const message = catalog.removed > 0
-    ? `${config.message} Catalog restored to ${catalog.kept} native model(s) (dropped ${catalog.removed} proxy-routed).`
-    : config.message;
-  return {
-    success: config.state !== "failed" && catalog.state !== "failed" && history.state !== "failed",
-    message,
-    artifacts: { config, catalog, history },
   };
 }
 
@@ -1595,24 +888,99 @@ export function getCodexConfigPath(): string {
   return CODEX_CONFIG_PATH;
 }
 
+export { formatApplyHistoryFailure };
+
+export {
+  providerBaseHost,
+  standaloneCodexRoutingTarget,
+} from "./inject/routing-target";
+export type { CodexRoutingTarget } from "./inject/routing-target";
+
+export {
+  applyEol,
+  buildOpenaiBaseUrlLine,
+  buildProfileFile,
+  buildProviderTableBlock,
+  buildRealtimeWsBaseUrlLine,
+  chooseCatalogPathForInjection,
+  currentExternalCodexModelProvider,
+  dominantEol,
+  externalCodexModelProvider,
+  setRootOpenaiBaseUrl,
+  setRootRealtimeWsBaseUrl,
+  stripInjectedOpenaiBaseUrl,
+} from "./inject/config-toml";
+
+export {
+  classifyCodexRouting,
+  getCodexRoutingKind,
+  isCodexRoutingInjected,
+} from "./inject/routing-classify";
+export type { CodexRoutingKind } from "./inject/routing-classify";
+
+export {
+  removeCodexConfig,
+  stripOpencodexConfig,
+} from "./inject/remove";
+
+export type {
+  CodexNativeRestoreResult,
+  CodexRestoreArtifactState,
+  CodexRestoreCatalogResult,
+  CodexRestoreConfigResult,
+  CodexRestoreHistoryResult,
+} from "./inject/restore";
+export {
+  failedHistoryRestoreFromOutcome,
+  restoreNativeCodex,
+  restoreNativeCodexAsync,
+  setBeforeRestoreConfigForTests,
+  skippedRestoreEnvelope,
+} from "./inject/restore";
+
+type MissingCodexConfig = { ok: true } | { ok: false; message: string };
+
 /**
- * Frame one failed apply history job honestly.
- *
- * A genuine lock keeps the established deferred/SKIPPED wording; any other
- * reason names itself instead of blaming the Codex app/IDE.
+ * A fresh Codex install can have its home directory but no config.toml yet: Codex writes
+ * that file lazily, and a user who never signed in to OpenAI (authless Desktop with a
+ * third-party provider, issue 5422) may never get one. A missing optional file is not
+ * evidence that Codex is absent, so injection plans against an empty config.toml and
+ * creates it inside the write boundary. A missing home DIRECTORY is different: that is
+ * either an uninitialized install or the wrong home, and guessing would write provider
+ * state where Codex is not looking.
  */
-export function formatApplyHistoryFailure(outcome: CodexHistoryJobOutcome, legacyMode: boolean): string {
-  // A busy database is a deferral no matter which half observed it: the lock
-  // contended (blocked/busy), or the worker acquired the lock and then found
-  // SQLite busy (failed with a busy history reason). Only those keep the
-  // deferred headline; every other failure is a real "NOT changed".
-  const busy =
-    (outcome.kind === "blocked" && outcome.reason === "busy") ||
-    (outcome.kind === "failed" && outcome.historyFailureReason === "busy");
-  const headline = legacyMode
-    ? "Codex resume history sync SKIPPED"
-    : busy
-      ? "Codex resume history migration deferred"
-      : "Codex resume history NOT changed";
-  return `  ⚠️ ${headline}: ${describeHistoryJobFailure(outcome, "apply", legacyMode)}\n`;
+function missingCodexConfigAdmission(): MissingCodexConfig {
+  const home = dirname(CODEX_CONFIG_PATH);
+  let homeIsDirectory = false;
+  try {
+    homeIsDirectory = statSync(home).isDirectory();
+  } catch {
+    homeIsDirectory = false;
+  }
+  if (homeIsDirectory) return { ok: true };
+  return {
+    ok: false,
+    message: `Codex home ${home} does not exist yet, so there is no config.toml to route. Start Codex once so it creates its home, then rerun 'ocx sync'. If Codex uses a different home, set CODEX_HOME to it.`,
+  };
+}
+
+/**
+ * Create the planned empty config.toml under the write boundary. It runs after the
+ * pre-images were captured (config absent), so compensation removes it again. The create is
+ * exclusive: a file that appeared since admission belongs to another writer, and this plan,
+ * derived from an absent file, must not replace it.
+ */
+
+function createEmptyCodexConfigInBoundary(): void {
+  try {
+    closeSync(openSync(CODEX_CONFIG_PATH, "wx", 0o600));
+  } catch (error) {
+    const appeared = (error as NodeJS.ErrnoException | null)?.code === "EEXIST";
+    throw new CodexInjectRefusal({
+      success: false,
+      message: appeared
+        ? `Codex config ${CODEX_CONFIG_PATH} appeared while injection was planned against its absence; nothing was changed. Rerun 'ocx sync'.`
+        : `Codex config not found at ${CODEX_CONFIG_PATH}, and creating it failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 }

@@ -1,0 +1,129 @@
+---
+title: Admission des corps de requête entrants
+description: Effet de l'augmentation des limites de corps sur les requêtes HTTP simultanées, les tentatives et le décompte mémoire.
+---
+
+La [référence de configuration des fournisseurs](/fr/reference/configuration/providers/) décrit
+`maxInboundBodyBytes`, la taille décodée maximale d'un corps JSON entrant. La valeur par défaut
+reste 256 MiB et les valeurs configurées restent comprises entre 1 MiB et 512 MiB. Redémarrez le
+proxy après avoir modifié la limite afin que l'écouteur et les lecteurs utilisent ensemble la
+valeur voulue.
+
+Conserver l'ancien budget partagé par défaut de 512 MiB ne supprime pas les compromis
+décrits ci-dessous concernant la file et la rétention pendant le cycle de vie des réponses.
+
+## Choisir explicitement le budget partagé
+
+`maxConcurrentInboundBodyBytes` est un réglage facultatif de **premier niveau** dans
+`config.json`, exprimé en octets. Sa valeur par défaut reste **512 MiB (`536870912`)**,
+comme auparavant. Une valeur absente, `0` ou invalide utilise cette valeur par défaut.
+Un entier positif valide est borné à **512 MiB–2 GiB (`536870912`–`2147483648`)** lors
+de son utilisation. Redémarrez le proxy après modification. Tous les écouteurs d'un même
+processus partagent un seul budget, distinct de `appOwnedMemoryBudgetMb`.
+
+Pour choisir une limite de 512 MiB par requête et activer explicitement un budget partagé
+de 2 GiB, ajoutez ces champs au premier niveau de votre `config.json`, puis redémarrez :
+
+```json
+{
+  "maxInboundBodyBytes": 536870912,
+  "maxConcurrentInboundBodyBytes": 2147483648
+}
+```
+
+Ce choix de l'opérateur augmente le pic potentiel de consommation mémoire. Le proxy ne
+détecte pas automatiquement la RAM disponible et ne choisit pas le budget en fonction de celle-ci.
+
+## Augmenter la limite modifie la simultanéité
+
+Quand la limite effective dépasse 256 MiB, chaque requête HTTP concernée doit réserver toute
+sa marge par requête **avant toute lecture du corps**. Ces réservations partagent le budget
+`maxConcurrentInboundBodyBytes` du processus, dont la valeur par défaut reste **512 MiB**.
+
+Avant la fin de l'analyse JSON avec contrôle de taille, ni un petit `Content-Length` ni un petit
+corps compressé sur le réseau ne réduisent la réservation. L'admission ne considère pas ces
+valeurs comme une preuve fiable de la taille décodée ou normalisée du JSON.
+
+Après une analyse JSON réussie dans les limites de taille, le lecteur réduit la réservation
+au maximum des octets observés sur le réseau, des octets décodés et de la mesure existante du
+JSON normalisé lorsqu'un traducteur fournit un budget pour cette mesure. La réservation ne
+peut que diminuer et reste plafonnée à la marge initiale par requête ; une mesure du JSON
+normalisé supérieure à cette marge ne l'augmente jamais. Les contrôles UTF-8 et de JSON
+resérialisé sont conservés ; la longueur d'entrée ne remplace pas la taille potentiellement
+plus grande du JSON normalisé.
+
+Avec le **budget partagé par défaut de 512 MiB** et une **limite de 512 MiB par requête**,
+**un seul envoi non encore analysé** peut réserver toute sa marge. Même si l'analyse réduit
+sa réservation à **un octet**, la capacité restante est inférieure à 512 MiB. La prochaine
+marge complète doit donc attendre qu'assez de capacité soit libérée. La valeur par défaut
+**ne résout pas** le problème initial de simultanéité avec une limite de 512 MiB par requête.
+
+Définir explicitement `maxConcurrentInboundBodyBytes` à `2147483648` choisit **2 GiB** et
+permet jusqu'à **4 envois réservant chacun 512 MiB** avant l'analyse et les réductions après
+mesure. Ce budget de 2 GiB ne fixe pas un plafond de 4 requêtes après l'analyse : par exemple,
+**8 très petites requêtes peuvent diffuser leur réponse simultanément** lorsque les réservations
+réduites laissent de la place aux admissions suivantes, sous réserve du budget partagé et
+des autres limites.
+
+La réservation réduite reste détenue pendant le travail asynchrone et l'attente du fournisseur,
+jusqu'à la fin du flux de réponse (EOF), une erreur ou la fin de l'annulation. L'analyse seule
+ne la libère pas. Si le client se déconnecte, elle reste détenue jusqu'à la fin de l'annulation
+côté producteur. Elle est libérée exactement une fois, même si erreur, abandon et annulation
+se produisent en concurrence.
+
+Les points de terminaison POST concernés sont `/v1/responses`, `/v1/responses/compact`,
+`/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`,
+`/v1/images/generations`, `/v1/images/edits` et `/v1/alpha/search`.
+Les images, la recherche et le comptage de jetons conservent leurs limites configurables
+existantes par corps. Les modifications d’images via le pont xAI ont aussi un plafond fixe de 100 MiB par requête. La limite la plus basse s’applique. Les traductions directes internes et les appels combo ne réservent pas
+une deuxième marge HTTP. Les limites de gestion, d'audio, d'historique de contexte et de
+WebSocket restent inchangées.
+
+Ce contrôle supplémentaire ne s'applique que si la valeur effective de `maxInboundBodyBytes`
+dépasse 256 MiB. Omettre ce réglage par requête ou le définir à `0` conserve sa valeur par
+défaut de 256 MiB et laisse le contrôle inactif. Omettre ou mettre à zéro
+`maxConcurrentInboundBodyBytes` choisit au contraire le budget partagé par défaut de 512 MiB,
+sans désactiver un contrôle déjà actif. Les limites existantes sur le nombre de requêtes et
+les autres ressources continuent de s'appliquer.
+
+## Refus temporaire ou corps trop volumineux
+
+Si la marge complète est temporairement indisponible, la requête peut rejoindre une **file
+FIFO de 32 requêtes en attente au maximum**, avec une **attente limitée à 120 secondes**.
+Pendant l'attente, l'application ne lit pas les corps des requêtes. Une réduction après mesure ou une libération
+finale permet d'admettre les requêtes dans l'ordre de la file. Une requête abandonnée pendant
+l'attente est retirée de la file et son corps non lu est annulé sans être consommé.
+
+Une file pleine ou une attente expirée entraîne HTTP **503**, `Retry-After: 1` et le code
+d'erreur `server_busy`, avant l'analyse du corps ou l'envoi au fournisseur. Les corps non lus
+sont annulés lors du refus. Les clients Messages et de comptage de jetons reçoivent une erreur
+au format Anthropic de type `overloaded_error` ; les clients compatibles OpenAI reçoivent
+`server_error`. Les contrôles d'authentification et d'origine précèdent l'admission et la mise
+en file.
+
+Respectez l'en-tête de nouvelle tentative et la temporisation du client. L'attente bornée et
+les réservations mesurées réduisent les refus de capacité évitables, sans éliminer toutes les
+réponses 503. Augmenter encore la limite par requête ne résout pas un épuisement durable de
+la capacité.
+
+Un corps dépassant sa limite par requête suit toujours le traitement HTTP **413** existant.
+Une taille déclarée excessive emprunte cette voie plutôt que de devenir un refus pour serveur
+occupé.
+
+## Ce que mesure le budget
+
+Le budget configuré compte des unités d'admission : les marges complètes avant l'analyse,
+puis les réservations mesurées. Il **ne préalloue ni 2 GiB ni le volume configuré** et
+**ne borne ni la RSS du processus ni le tas des objets analysés**. Le décodage, les chaînes,
+les graphes d'objets, les copies de requêtes et les autres états de l'application consomment
+de la mémoire supplémentaire ; la consommation réelle peut donc dépasser le budget.
+
+Choisir 2 GiB au lieu du budget partagé par défaut de 512 MiB quadruple la réservation totale
+possible. Avec une limite de 512 MiB par requête, ce choix explicite admet jusqu'à quatre envois
+complets avant l'analyse au lieu d'un, ce qui augmente le pic potentiel de consommation mémoire.
+Choisissez le budget selon la marge mémoire de votre déploiement. Une limite par requête
+inférieure ou égale à 256 MiB laisse ce contrôle inactif, quel que soit le budget partagé.
+
+Conservez si possible la limite par requête par défaut. Augmentez-la volontairement si un
+parcours avec un historique volumineux l'exige, en tenant compte du pic mémoire potentiellement
+plus élevé et de l'attente bornée.

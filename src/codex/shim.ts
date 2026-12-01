@@ -1,119 +1,111 @@
 import { randomUUID } from "node:crypto";
-import { delimiter, dirname, extname, join, posix } from "node:path";
+import { beginCodexCliSelectionParentWrite, withCodexCliSelectionParentWriteAsync, CodexCliSelectionMutationBusyError } from "./cli-update-selection-gate";
 import {
-  chmodSync,
-  closeSync,
   existsSync,
-  fstatSync,
   lstatSync,
-  mkdirSync,
-  openSync,
   readFileSync,
-  readdirSync,
-  readSync,
-  renameSync,
-  rmdirSync,
-  statSync,
-  type Stats,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { delimiter, join, posix, win32 } from "node:path";
+import { durableBunRuntime, type DurableBunRuntime } from "../lib/bun-runtime";
+import type { FileIdentity } from "../lib/file-identity";
+import { assertSelectedRuntimeWritable, RuntimePreflightError, type RuntimePreflightDeps } from "../lib/bun-runtime-preflight";
 import { getConfigDir } from "../config";
-import { BUN_RUNTIME_PATH_ENV, BUN_RUNTIME_SOURCE_ENV, durableBunRuntime } from "../lib/bun-runtime";
-import type { BunRuntimeSource } from "../lib/bun-runtime";
-import { isProcessAlive } from "../lib/process-control";
-import { serviceApiTokenFilePath } from "../lib/service-secrets";
-import { recordOwnedConfigPath } from "../lib/config-ownership";
-import { windowsEnvIndirectBatchValue } from "../lib/win-paths";
 import { isWslRuntime, wslAutomountRoot } from "./home";
 import { truncateRetainedUtf8 } from "../lib/admission";
+import { SHIM_MARKER, UNIX_SHIM_REVISION_MARKER } from "./shim-templates";
+import {
+  hasUsableBackingPath,
+  isCurrentShimProbe,
+  isCurrentUnixShimProbe,
+  isHealthyShimProbe,
+  isVersionManagerOwnedCodexPath,
+  restoreWithoutReplacing,
+  sameFingerprint,
+  sameFingerprintAfterRename,
+  sameStableShimPathProbe,
+  shimPathFingerprint,
+  stableShimPathProbe,
+  type ShimPathFingerprint,
+  type StableShimPathProbe,
+} from "./shim-fingerprint";
+import {
+  fileErrorCode,
+  readStateResult,
+  stateFiles,
+  statePath,
+  writeState,
+  type ShimFileState,
+  type ShimState,
+} from "./shim-state-file";
+import {
+  CODEX_SHIM_INSTALL_PROBE_TIMEOUT_MS,
+  MAX_DIAGNOSTIC_VALUE_BYTES,
+  probeUnixShimFiles,
+  type UnixShimProbeResult,
+} from "./shim-probe";
+import { tryAcquireShimRestoreLock } from "./shim-restore-lock";
+import { refreshAdmittedWindowsShims, refreshObsoleteWindowsShim } from "./shim-windows-refresh";
+import {
+  isWindowsInteropDir,
+  isExecutableCodexCandidate,
+  inspectShimFile,
+  realIsDirectory,
+  resolveStableFnmCodexPath,
+  type CodexPathScanDeps,
+} from "./shim-path-resolution";
+import { ownedWrapperFingerprint, windowsShimContent, wrapperInodeIsOurs, writeShim } from "./shim-wrapper-write";
+import {
+  checkLegacyShimRecord,
+  hostShimPathApi,
+  guardedRenameSync as renameSync,
+  guardedUnlinkSync as unlinkSync,
+  legacyShimBackupPath,
+  legacyShimDirectoryUnchanged,
+  legacyShimFilesProblem,
+  legacyShimFreshLaunchersProblem,
+  legacyShimManualRestoreMessage,
+  setLegacyShimMutationGuard,
+} from "./shim-legacy-record";
 
-const SHIM_MARKER = "opencodex codex autostart shim";
-const CODEX_SHIM_PROBE_BYTES = 16 * 1024;
+export { buildUnixCodexShim, buildWindowsCodexShim, buildWindowsPowerShellCodexShim } from "./shim-templates";
+export { isVersionManagerOwnedCodexPath } from "./shim-fingerprint";
+export { CODEX_SHIM_STATE_MAX_BYTES } from "./shim-state-file";
+export { setCodexShimProbeHookForTests, setCodexShimProbeShellForTests, setCodexShimProbeObservationMsForTests } from "./shim-probe";
+export type { CodexShimBackingForCommand } from "./shim-inspect";
+export type { CodexPathScanDeps } from "./shim-path-resolution";
+export { isWindowsInteropDir } from "./shim-path-resolution";
+export { isLocalAbsoluteInspectionPath, inspectCodexShimBackingForCommand } from "./shim-inspect";
+
+import { isShim, diagnoseCodexShim } from "./shim-diagnostics";
+import { installUnixOverlay, autoRestoreUnixOverlay, uninstallUnixCodexShim, overlayPaths } from "./shim-overlay";
+export { diagnoseCodexShim, codexShimStatus, type CodexShimDiagnostic } from "./shim-diagnostics";
+
 export const CODEX_SHIM_REPLACEMENT_STABLE_MS = 100;
-export const CODEX_SHIM_STATE_MAX_BYTES = 1024 * 1024;
-const CODEX_SHIM_RESTORE_LOCK_STALE_MS = 30_000;
-const MAX_DIAGNOSTIC_VALUE_BYTES = 8 * 1024;
+
 let lastShimDiscoveryError: string | null = null;
 /** Last human-readable reason discovery returned null (exposed for doctor/tests). */
 export function lastCodexDiscoveryError(): string | null {
   return lastShimDiscoveryError;
 }
-const CODEX_INTERNAL_COMMANDS = [
-  "app-server",
-  "archive",
-  "apply",
-  "cloud",
-  "completion",
-  "debug",
-  "delete",
-  "doctor",
-  "exec-server",
-  "features",
-  "fork",
-  "help",
-  "login",
-  "logout",
-  "mcp",
-  "plugin",
-  "sandbox",
-  "unarchive",
-  "update",
-];
 
-// Codex accepts global options before a subcommand. The shim must skip the value belonging to
-// these options before it decides which first positional token is the real subcommand. Keep this
-// list aligned with `codex --help`; `--option=value` and attached short forms stay one token.
-const CODEX_GLOBAL_OPTIONS_WITH_VALUE = [
-  "-c", "--config",
-  "--enable", "--disable",
-  "--remote", "--remote-auth-token-env",
-  "-i", "--image",
-  "-m", "--model",
-  "--local-provider",
-  "-p", "--profile",
-  "-s", "--sandbox",
-  "-C", "--cd",
-  "--add-dir",
-  "-a", "--ask-for-approval",
-];
-
-interface ShimState {
-  platform: NodeJS.Platform;
-  wrapperPath: string;
-  originalPath: string;
-  backupPath: string;
-  wrappers?: ShimFileState[];
-}
-
-interface ShimFileState {
-  wrapperPath: string;
-  originalPath: string;
-  backupPath: string;
-  realPath?: string;
-  preserveOnly?: boolean;
-}
-
-interface ShimPathFingerprint {
-  dev: number;
-  ino: number;
-  kind: "file" | "symlink";
-  mode: number;
-  size: number;
-  mtimeMs: number;
-  ctimeMs: number;
-  target?: Omit<ShimPathFingerprint, "target">;
-}
-
-interface StableShimPathProbe {
-  fingerprint: ShimPathFingerprint;
-  prefix: string;
-}
-
-interface InstallCodexShimInternalOptions {
+interface InstallCodexShimInternalOptions extends RuntimePreflightDeps {
+  runtime?: DurableBunRuntime;
+  runtimeAdmitted?: boolean;
   expectedReplacements?: ReadonlyMap<string, ShimPathFingerprint>;
   allowFreshInstall: boolean;
   beforeGuardedRefresh?: (wrapperPath: string, index: number) => void;
+}
+
+function discoveredCodexPath(path: string, posixPaths: boolean, realpath?: (path: string) => string): string | null {
+  const resolved = resolveStableFnmCodexPath(path, posixPaths, realpath);
+  if (resolved !== null) return resolved;
+  lastShimDiscoveryError = truncateRetainedUtf8(
+    `Found codex at ${path} inside fnm's temporary multishell path, but it did not resolve to a durable Node installation. `
+    + "Refusing to install a shim; retry after fnm selects a stable installation.",
+    MAX_DIAGNOSTIC_VALUE_BYTES,
+  );
+  return null;
 }
 
 export type CodexShimAutoRestoreResult =
@@ -121,172 +113,24 @@ export type CodexShimAutoRestoreResult =
   | { status: "ineligible" | "deferred"; message?: string }
   | { status: "restored"; message: string };
 
-function cliEntry(): { bun: string; bunRuntimeSource: BunRuntimeSource; cli: string } {
-  // Bundled Bun path (survives `ocx update`); all three shim builders
-  // (Unix / Windows cmd / Windows PowerShell) receive it via this entry.
-  // This module lives in src/codex/, the CLI entry in src/cli/index.ts.
-  // Path and provenance resolve together so the marker always describes this binary.
-  const runtime = durableBunRuntime();
-  return { bun: runtime.path, bunRuntimeSource: runtime.source, cli: join(import.meta.dir, "..", "cli", "index.ts") };
-}
-
 function commandNames(name: string): string[] {
   if (process.platform !== "win32") return [name];
   const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD;.PS1").split(";").filter(Boolean);
   return [name, ...exts.flatMap(ext => [`${name}${ext.toLowerCase()}`, `${name}${ext.toUpperCase()}`])];
 }
 
-function isShim(path: string): boolean {
-  try {
-    return readFileSync(path, "utf8").includes(SHIM_MARKER);
-  } catch {
-    return false;
-  }
-}
-
-function isHealthyShim(path: string, platform: NodeJS.Platform): boolean {
-  try {
-    const content = readFileSync(path, "utf8");
-    if (content.length < 180 || !content.includes(SHIM_MARKER) || !content.includes("ensure")) return false;
-    if (platform !== "win32" && (lstatSync(path).mode & 0o111) === 0) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readShimProbePrefix(path: string): string {
-  const fd = openSync(path, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(CODEX_SHIM_PROBE_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return buffer.toString("utf8", 0, bytesRead);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function statFingerprint(path: string, follow: boolean): Omit<ShimPathFingerprint, "target"> | null {
-  try {
-    const stat = follow ? statSync(path) : lstatSync(path);
-    if (follow ? !stat.isFile() : (!stat.isFile() && !stat.isSymbolicLink())) return null;
-    return {
-      dev: stat.dev,
-      ino: stat.ino,
-      kind: stat.isSymbolicLink() ? "symlink" : "file",
-      mode: stat.mode,
-      size: stat.size,
-      mtimeMs: stat.mtimeMs,
-      ctimeMs: stat.ctimeMs,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function sameFingerprint(
-  left: ShimPathFingerprint | Omit<ShimPathFingerprint, "target">,
-  right: ShimPathFingerprint | Omit<ShimPathFingerprint, "target">,
-): boolean {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.kind === right.kind
-    && left.mode === right.mode
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs
-    && left.ctimeMs === right.ctimeMs
-    && (!("target" in left) || !("target" in right)
-      ? true
-      : left.target === undefined && right.target === undefined
-        ? true
-        : left.target !== undefined && right.target !== undefined
-          ? sameFingerprint(left.target, right.target)
-          : false);
-}
-
-function stableShimPathProbe(path: string): StableShimPathProbe | null {
-  const before = statFingerprint(path, false);
-  if (!before) return null;
-  const targetBefore = before.kind === "symlink" ? statFingerprint(path, true) : undefined;
-  if (before.kind === "symlink" && !targetBefore) return null;
-  let prefix: string;
-  try {
-    prefix = readShimProbePrefix(path);
-  } catch {
-    return null;
-  }
-  const targetAfter = before.kind === "symlink" ? statFingerprint(path, true) : undefined;
-  const after = statFingerprint(path, false);
-  if (!after || !sameFingerprint(before, after)) return null;
-  if (before.kind === "symlink") {
-    if (!targetBefore || !targetAfter || !sameFingerprint(targetBefore, targetAfter)) return null;
-  }
-  const fingerprint: ShimPathFingerprint = {
-    ...before,
-    ...(targetBefore ? { target: targetBefore } : {}),
-  };
-  const contentSize = fingerprint.target?.size ?? fingerprint.size;
-  return contentSize > 0 ? { fingerprint, prefix } : null;
-}
-
-function sameStableShimPathProbe(left: StableShimPathProbe, right: StableShimPathProbe): boolean {
-  return left.prefix === right.prefix && sameFingerprint(left.fingerprint, right.fingerprint);
-}
-
-function isHealthyShimProbe(probe: StableShimPathProbe, platform: NodeJS.Platform): boolean {
-  if (probe.prefix.length < 180 || !probe.prefix.includes(SHIM_MARKER) || !probe.prefix.includes("ensure")) return false;
-  const mode = probe.fingerprint.target?.mode ?? probe.fingerprint.mode;
-  return platform === "win32" || (mode & 0o111) !== 0;
-}
-
-function hasUsableBackingPath(file: ShimFileState): boolean {
-  return [existsSync(file.backupPath) ? file.backupPath : undefined, file.realPath]
-    .some(path => {
-      if (!path) return false;
-      const fingerprint = statFingerprint(path, true);
-      return fingerprint !== null && fingerprint.size > 0;
-    });
-}
-
-/**
- * A PATH entry that reaches Windows through WSL drive interop
- * (`<automount-root>/<drive>/...`; root defaults to /mnt, configurable via
- * /etc/wsl.conf [automount] root).
- */
-export function isWindowsInteropDir(dir: string, automountRoot = "/mnt"): boolean {
-  const root = automountRoot.replace(/\/+$/, "");
-  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escaped}/[a-z](/|$)`, "i").test(dir);
-}
-
-export type CodexPathScanDeps = {
-  pathValue?: string;
-  wsl?: boolean;
-  /** Treat PATH entries as POSIX paths (WSL context). Defaults to wsl || non-win32. */
-  posixPaths?: boolean;
-  automountRoot?: string;
-  exists?: (path: string) => boolean;
-  isShimFile?: (path: string) => boolean;
-  isDirectory?: (path: string) => boolean;
-};
-
-function realIsDirectory(path: string): boolean {
-  try {
-    return lstatSync(path).isDirectory();
-  } catch {
-    return true; // unreadable -> treat as unusable
-  }
-}
-
 export function findCodexOnPath(deps: CodexPathScanDeps = {}): string | null {
   lastShimDiscoveryError = null;
   const exists = deps.exists ?? existsSync;
-  const shimFile = deps.isShimFile ?? isShim;
+  const shimFile = deps.isShimFile ?? (process.platform === "win32" ? isShim : (path: string) => inspectShimFile(path) !== false);
   const isDir = deps.isDirectory ?? realIsDirectory;
+  const eligible = deps.executableEligible ?? (deps.exists ? () => true : isExecutableCodexCandidate);
   const wsl = deps.wsl ?? (process.platform === "linux" && isWslRuntime());
   const usePosix = deps.posixPaths ?? (wsl || process.platform !== "win32");
-  const joinPath = usePosix ? posix.join : join;
-  const pathSep = usePosix ? ":" : delimiter;
+  // The injected path flavour governs join and separator alike; host-native `join` and
+  // `delimiter` made a Windows-flavoured scan split `C:\...` on a Linux host.
+  const joinPath = usePosix ? posix.join : win32.join;
+  const pathSep = usePosix ? ":" : win32.delimiter;
   const automountRoot = deps.automountRoot ?? (wsl ? wslAutomountRoot() : "/mnt");
   // Windows npm prefixes ship codex.exe/codex.cmd next to the extensionless sh launcher.
   const interopNames = ["codex", "codex.exe", "codex.cmd", "codex.ps1"];
@@ -308,8 +152,14 @@ export function findCodexOnPath(deps: CodexPathScanDeps = {}): string | null {
     const names = isWindowsInteropDir(dir, automountRoot) ? interopNames : commandNames("codex");
     for (const name of names) {
       const path = joinPath(dir, name);
-      if (!exists(path) || shimFile(path)) continue;
-      if (!isDir(path)) return path;
+      if (!exists(path)) continue;
+      if (usePosix && (path === overlayPaths().wrapper || !eligible(path))) continue;
+      if (shimFile(path)) continue;
+      if (!isDir(path)) {
+        const resolved = discoveredCodexPath(path, usePosix, deps.realpath);
+        if (resolved !== null) return resolved;
+        return null;
+      }
     }
   }
 
@@ -328,11 +178,13 @@ function findWindowsCodexTargets(): ShimFileState[] | null {
   lastShimDiscoveryError = null;
   for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
     const exe = join(dir, "codex.exe");
-    if (existsSync(exe) && !isShim(exe)) {
+    const stableExe = existsSync(exe) && !isShim(exe) ? discoveredCodexPath(exe, false) : exe;
+    if (stableExe === null) return null;
+    if (existsSync(stableExe) && !isShim(stableExe)) {
       try {
-        if (!lstatSync(exe).isDirectory()) {
+        if (!lstatSync(stableExe).isDirectory()) {
           lastShimDiscoveryError = truncateRetainedUtf8(
-            `Found codex.exe at ${exe}. Refusing to rename a real .exe because exact codex.exe invocations would break; ` +
+            `Found codex.exe at ${stableExe}. Refusing to rename a real .exe because exact codex.exe invocations would break; ` +
             "install a codex.cmd/codex.ps1 launcher or use `ocx service install` for autostart.",
             MAX_DIAGNOSTIC_VALUE_BYTES,
           );
@@ -349,9 +201,12 @@ function findWindowsCodexTargets(): ShimFileState[] | null {
     const targets: ShimFileState[] = [];
     for (const path of [cmd, ps1, gitBashLauncher]) {
       if (!existsSync(path) || isShim(path)) continue;
+      const stablePath = discoveredCodexPath(path, false);
+      if (stablePath === null) return null;
+      if (!existsSync(stablePath) || isShim(stablePath)) continue;
       try {
-        if (!lstatSync(path).isDirectory()) {
-          targets.push({ wrapperPath: path, originalPath: path, backupPath: backupPathFor(path) });
+        if (!lstatSync(stablePath).isDirectory()) {
+          targets.push({ wrapperPath: stablePath, originalPath: stablePath, backupPath: backupPathFor(stablePath) });
         }
       } catch { /* keep scanning */ }
     }
@@ -361,303 +216,126 @@ function findWindowsCodexTargets(): ShimFileState[] | null {
 }
 
 function backupPathFor(path: string): string {
-  const ext = extname(path);
-  return ext ? `${path.slice(0, -ext.length)}.opencodex-real${ext}` : `${path}.opencodex-real`;
+  return legacyShimBackupPath(path);
 }
 
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-// Provenance is required rather than defaulted: a default would let a caller pass an
-// override binary and silently label it something else, which is precisely the
-// path/marker disagreement this feature exists to prevent.
-//
-// The marker is scoped to the `ensure` invocation in every flavor below and is never
-// exported into the shim's own environment. A shim wraps the real `codex`, so an
-// exported marker would be inherited by Codex and everything it spawns — a shell that
-// then ran a *different* Bun directly would carry a provenance describing a binary it
-// is not executing.
-export function buildUnixCodexShim(realCodexPath: string, bunPath: string, cliPath: string, bunRuntimeSource: BunRuntimeSource, tokenFile = serviceApiTokenFilePath()): string {
-  const internalCommands = CODEX_INTERNAL_COMMANDS.join("|");
-  const valueOptions = CODEX_GLOBAL_OPTIONS_WITH_VALUE.join("|");
-  return `#!/usr/bin/env sh
-# ${SHIM_MARKER}
-if [ -z "$OPENCODEX_API_AUTH_TOKEN" ] && [ -f ${shQuote(tokenFile)} ]; then
-  OPENCODEX_API_AUTH_TOKEN="$(cat ${shQuote(tokenFile)})"
-  export OPENCODEX_API_AUTH_TOKEN
-fi
-ocx_subcommand=""
-ocx_skip_next=0
-for ocx_arg in "$@"; do
-  if [ "$ocx_skip_next" -eq 1 ]; then
-    ocx_skip_next=0
-    continue
-  fi
-  case "$ocx_arg" in
-    --)
-      break
-      ;;
-    ${valueOptions})
-      ocx_skip_next=1
-      ;;
-    --help|-h|--version|-V)
-      ocx_subcommand="$ocx_arg"
-      break
-      ;;
-    -*)
-      ;;
-    *)
-      ocx_subcommand="$ocx_arg"
-      break
-      ;;
-  esac
-done
-case "$ocx_subcommand" in
-  ${internalCommands}|--help|-h|--version|-V)
-    ;;
-  *)
-    if [ -z "$OCX_SHIM_BYPASS" ]; then
-      ${BUN_RUNTIME_SOURCE_ENV}=${shQuote(bunRuntimeSource)} ${BUN_RUNTIME_PATH_ENV}=${shQuote(bunPath)} ${shQuote(bunPath)} ${shQuote(cliPath)} ensure >/dev/null 2>&1 || true
-    fi
-    ;;
-esac
-exec ${shQuote(realCodexPath)} "$@"
-`;
-}
-
-function windowsBatchValue(value: string): string {
-  return value
-    .replace(/%/g, "%%")
-    .replace(/\^/g, "^^")
-    .replace(/"/g, "")
-    .replace(/[\r\n]/g, "");
-}
-
-function windowsBatchSet(name: string, value: string): string {
-  // Paths are rewritten to %USERPROFILE%-style env indirection: cmd.exe parses .cmd
-  // files in the OEM codepage, so a literal non-ASCII profile prefix (Korean/Chinese
-  // usernames) written as UTF-8 turns to mojibake. The env token expands natively in
-  // the right codepage at parse time; no `chcp` here — this shim runs in the USER's
-  // console and must not leak a codepage change into it.
-  return `set "${name}=${windowsEnvIndirectBatchValue(value, windowsBatchValue)}"`;
-}
-
-export function buildWindowsCodexShim(realCodexPath: string, bunPath: string, cliPath: string, bunRuntimeSource: BunRuntimeSource): string {
-  const internalCommandChecks = CODEX_INTERNAL_COMMANDS.map(command => `if /I "%~1"=="${command}" goto run_codex`).join("\r\n");
-  const valueOptionChecks = CODEX_GLOBAL_OPTIONS_WITH_VALUE.map(option => `if /I "%~1"=="${option}" goto skip_option_value`).join("\r\n");
-  return `@echo off\r
-rem ${SHIM_MARKER}\r
-${windowsBatchSet("OCX_REAL_CODEX", realCodexPath)}\r
-${windowsBatchSet("OCX_BUN", bunPath)}\r
-${windowsBatchSet("OCX_CLI", cliPath)}\r
-${windowsBatchSet("OCX_API_TOKEN_FILE", serviceApiTokenFilePath())}\r
-if "%OPENCODEX_API_AUTH_TOKEN%"=="" if exist "%OCX_API_TOKEN_FILE%" set /p OPENCODEX_API_AUTH_TOKEN=<"%OCX_API_TOKEN_FILE%"\r
-if not "%OCX_SHIM_BYPASS%"=="" goto run_codex\r
-goto scan_codex_args\r
-:scan_codex_args\r
-if "%~1"=="" goto ensure_ocx\r
-if "%~1"=="--" goto ensure_ocx\r
-${valueOptionChecks}\r
-${internalCommandChecks}\r
-if /I "%~1"=="--help" goto run_codex\r
-if /I "%~1"=="-h" goto run_codex\r
-if /I "%~1"=="--version" goto run_codex\r
-if /I "%~1"=="-V" goto run_codex\r
-set "OCX_SCAN_ARG=%~1"\r
-if "%OCX_SCAN_ARG:~0,1%"=="-" goto shift_codex_arg\r
-goto ensure_ocx\r
-:skip_option_value\r
-shift\r
-if "%~1"=="" goto ensure_ocx\r
-:shift_codex_arg\r
-shift\r
-goto scan_codex_args\r
-:ensure_ocx\r
-setlocal\r
-${windowsBatchSet(BUN_RUNTIME_SOURCE_ENV, bunRuntimeSource)}\r
-${windowsBatchSet(BUN_RUNTIME_PATH_ENV, bunPath)}\r
-"%OCX_BUN%" "%OCX_CLI%" ensure >nul 2>nul\r
-endlocal\r
-:run_codex\r
-"%OCX_REAL_CODEX%" %*\r
-`;
-}
-
-function psString(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-export function buildWindowsPowerShellCodexShim(realCodexPath: string, bunPath: string, cliPath: string, bunRuntimeSource: BunRuntimeSource): string {
-  const internalCommands = CODEX_INTERNAL_COMMANDS.map(command => psString(command)).join(", ");
-  const valueOptions = CODEX_GLOBAL_OPTIONS_WITH_VALUE.map(option => psString(option)).join(", ");
-  const tokenFile = serviceApiTokenFilePath();
-  return `#!/usr/bin/env pwsh
-# ${SHIM_MARKER}
-if (-not $env:OPENCODEX_API_AUTH_TOKEN -and (Test-Path -LiteralPath ${psString(tokenFile)})) {
-  $env:OPENCODEX_API_AUTH_TOKEN = (Get-Content -Raw -LiteralPath ${psString(tokenFile)}).Trim()
-}
-$internalCommands = @(${internalCommands})
-$valueOptions = @(${valueOptions})
-$subcommand = ""
-$skipNext = $false
-foreach ($argValue in $args) {
-  $argText = [string]$argValue
-  if ($skipNext) { $skipNext = $false; continue }
-  if ($argText -eq "--") { break }
-  if ($valueOptions -contains $argText) { $skipNext = $true; continue }
-  if (@("--help", "-h", "--version", "-V") -contains $argText) { $subcommand = $argText; break }
-  if ($argText.StartsWith("-")) { continue }
-  $subcommand = $argText
-  break
-}
-$skipEnsure = $env:OCX_SHIM_BYPASS -or $internalCommands -contains $subcommand -or @("--help", "-h", "--version", "-V") -contains $subcommand
-if (-not $skipEnsure) {
-  $priorRuntimeSource = $env:${BUN_RUNTIME_SOURCE_ENV}
-  $priorRuntimePath = $env:${BUN_RUNTIME_PATH_ENV}
-  $env:${BUN_RUNTIME_SOURCE_ENV} = ${psString(bunRuntimeSource)}
-  $env:${BUN_RUNTIME_PATH_ENV} = ${psString(bunPath)}
-  try { & ${psString(bunPath)} ${psString(cliPath)} ensure *> $null }
-  finally {
-    if ($null -eq $priorRuntimeSource) { Remove-Item Env:\\${BUN_RUNTIME_SOURCE_ENV} -ErrorAction SilentlyContinue }
-    else { $env:${BUN_RUNTIME_SOURCE_ENV} = $priorRuntimeSource }
-    if ($null -eq $priorRuntimePath) { Remove-Item Env:\\${BUN_RUNTIME_PATH_ENV} -ErrorAction SilentlyContinue }
-    else { $env:${BUN_RUNTIME_PATH_ENV} = $priorRuntimePath }
+/**
+ * Why auto-restore refused, in the operator's own terms. Auto-restore used to
+ * return a bare `{ status: "ineligible" }`, and the CLI warns only when a
+ * message is present, so `ocx start`, `ocx ensure`, and `ocx service repair` all
+ * reported success while routing quietly stayed native (#2412, the cause behind
+ * the misleading green status in #2411).
+ */
+function destroyedShimMessage(file: ShimFileState): string {
+  const wrapper = existsSync(file.wrapperPath)
+    ? stableShimPathProbe(file.wrapperPath)?.prefix.includes(SHIM_MARKER) ? "present but unusable" : "present but not an opencodex shim"
+    : "missing";
+  const backup = existsSync(file.backupPath) ? "present" : "missing";
+  const base = `Codex autostart shim not restored: wrapper ${wrapper} at ${file.wrapperPath}; original backup ${backup} at ${file.backupPath}.`;
+  if (!isVersionManagerOwnedCodexPath(file.wrapperPath)) {
+    return `${base} Re-run 'ocx codex-shim install' once the Codex binary is stable.`;
   }
-}
-& ${psString(realCodexPath)} @args
-exit $LASTEXITCODE
-`;
+  return `${base} This Codex binary is owned by a version manager (mise/asdf/volta), so opencodex will not wrap it as a new original — the next upgrade would overwrite the shim and its backup again. Route through Codex instead with 'ocx start', and use 'ocx service install' for autostart.`;
 }
 
-interface ShimStateReadResult {
-  state: ShimState | null;
-  warning?: string;
+let codexShimGuardedWriteHookForTests: (() => void) | null = null;
+let codexShimFreshWriteHookForTests: (() => void) | null = null;
+let codexShimRollbackRestoreHookForTests: ((target: ShimFileState) => void) | null = null;
+
+/** Narrow deterministic seam for guarded partial-write rollback tests. */
+export function setCodexShimGuardedWriteHookForTests(hook: (() => void) | null): void {
+  codexShimGuardedWriteHookForTests = hook;
 }
 
-function fileErrorCode(error: unknown): string | undefined {
-  return error && typeof error === "object" && "code" in error
-    ? String((error as { code?: unknown }).code)
-    : undefined;
+/** Narrow deterministic seam for fresh-install partial-write rollback tests. */
+export function setCodexShimFreshWriteHookForTests(hook: (() => void) | null): void {
+  codexShimFreshWriteHookForTests = hook;
 }
 
-function readBoundedRegularFile(path: string, maxBytes: number): { content: string } | { warning: string } | null {
-  let fd: number;
-  try {
-    fd = openSync(path, "r");
-  } catch (error) {
-    if (fileErrorCode(error) === "ENOENT") return null;
-    return { warning: `Codex shim state could not be opened as a regular file at ${path}.` };
+/**
+ * @internal Test-only seam for the rollback restore race.
+ *
+ * The window this closes opens after `sourceOccupied` is sampled and closes when
+ * the backup is republished, so no earlier hook can reach it: publishing from
+ * the fresh-write hook makes `sourceOccupied` true and skips the restore
+ * entirely.
+ */
+export function setCodexShimRollbackRestoreHookForTests(
+  hook: ((target: ShimFileState) => void) | null,
+): void {
+  codexShimRollbackRestoreHookForTests = hook;
+}
+
+interface FreshShimInstallJournalEntry {
+  target: ShimFileState;
+  movedOriginalFingerprint?: ShimPathFingerprint;
+  originalMovedToBackup: boolean;
+  writtenWrapperFingerprint?: ShimPathFingerprint;
+  wrapperWriteStarted: boolean;
+  /** dev/ino of the file our `writeShim()` created, recorded before anything can fail. */
+  writtenWrapperInode?: FileIdentity;
+}
+
+function rollbackFreshShimInstall(journal: readonly FreshShimInstallJournalEntry[]): void {
+  const errors: Error[] = [];
+  for (const entry of [...journal].reverse()) {
+    const target = entry.target;
+    let sourceOccupied = false;
+    let ownsWrapperNow = false;
+    try {
+      const wrapper = stableShimPathProbe(target.wrapperPath);
+      // Ownership is the inode our own write created. There is no marker-text
+      // fallback: the markers are public, so a concurrent updater's wrapper carries
+      // them too, and treating that as proof is how we would delete a file we never
+      // wrote. An in-place truncation of our file keeps the inode and is still ours
+      // to clean up; a replacement renamed over it has a different inode and is not.
+      const ownsWrapper = !target.preserveOnly
+        && entry.wrapperWriteStarted
+        && wrapper !== null
+        && wrapperInodeIsOurs(wrapper, entry.writtenWrapperInode, entry.writtenWrapperFingerprint);
+      ownsWrapperNow = ownsWrapper;
+      if (ownsWrapper) unlinkSync(target.wrapperPath);
+      else {
+        try {
+          lstatSync(target.originalPath);
+          sourceOccupied = true;
+        } catch (error) {
+          if (fileErrorCode(error) !== "ENOENT") sourceOccupied = true;
+        }
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error : new Error(String(error)));
+    }
+    try {
+      if (entry.originalMovedToBackup && existsSync(target.backupPath)) {
+        const movedOriginal = shimPathFingerprint(target.backupPath);
+        if (!movedOriginal || !entry.movedOriginalFingerprint
+          || !sameFingerprint(movedOriginal, entry.movedOriginalFingerprint)) {
+          throw new Error("Codex shim fresh-install backup changed during rollback");
+        }
+        if (sourceOccupied) {
+          // Something else occupies the source path. Dropping the backup is correct
+          // only when that something is a file we own; when a concurrent updater
+          // owns it, this backup is the user's real launcher and deleting it would
+          // lose the command entirely. Keep it in that case — a stray
+          // `codex.opencodex-real` is recoverable, a deleted launcher is not.
+          if (ownsWrapperNow) unlinkSync(target.backupPath);
+        } else {
+          // No-replace: sourceOccupied was sampled earlier, so a concurrent
+          // installer may have published a launcher at the original path since.
+          codexShimRollbackRestoreHookForTests?.(target);
+          restoreWithoutReplacing(target.backupPath, target.originalPath);
+        }
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error : new Error(String(error)));
+    }
   }
-  try {
-    const before = fstatSync(fd);
-    if (!before.isFile()) return { warning: `Codex shim state is not a regular file at ${path}; auto-restore skipped.` };
-    if (before.size > maxBytes) {
-      return { warning: `Codex shim state exceeds the 1 MiB startup limit at ${path}; auto-restore skipped.` };
-    }
-    const buffer = Buffer.allocUnsafe(before.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const bytesRead = readSync(fd, buffer, offset, buffer.length - offset, offset);
-      if (bytesRead === 0) return { warning: `Codex shim state changed while being read at ${path}; auto-restore skipped.` };
-      offset += bytesRead;
-    }
-    const extra = Buffer.allocUnsafe(1);
-    if (readSync(fd, extra, 0, 1, offset) !== 0) {
-      return { warning: `Codex shim state exceeds the 1 MiB startup limit at ${path}; auto-restore skipped.` };
-    }
-    const after = fstatSync(fd);
-    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size
-      || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
-      return { warning: `Codex shim state changed while being read at ${path}; auto-restore skipped.` };
-    }
-    return { content: buffer.toString("utf8") };
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function readStateResult(): ShimStateReadResult {
-  const bounded = readBoundedRegularFile(statePath(), CODEX_SHIM_STATE_MAX_BYTES);
-  if (!bounded) return { state: null };
-  if ("warning" in bounded) return { state: null, warning: bounded.warning };
-  try {
-    const value = JSON.parse(bounded.content) as unknown;
-    if (!value || typeof value !== "object") return { state: null };
-    const state = value as Record<string, unknown>;
-    if (typeof state.platform !== "string") return { state: null };
-    const validFile = (item: unknown): item is ShimFileState => {
-      if (!item || typeof item !== "object") return false;
-      const file = item as Record<string, unknown>;
-      return typeof file.wrapperPath === "string"
-        && typeof file.originalPath === "string"
-        && typeof file.backupPath === "string"
-        && (file.realPath === undefined || typeof file.realPath === "string")
-        && (file.preserveOnly === undefined || typeof file.preserveOnly === "boolean");
-    };
-    if (state.wrappers !== undefined) {
-      if (!Array.isArray(state.wrappers) || state.wrappers.length === 0 || !state.wrappers.every(validFile)) return { state: null };
-    } else if (!validFile(state)) {
-      return { state: null };
-    }
-    return { state: state as unknown as ShimState };
-  } catch {
-    return { state: null };
-  }
-}
-
-function readState(): ShimState | null {
-  return readStateResult().state;
-}
-
-function statePath(): string {
-  return join(getConfigDir(), "codex-shim.json");
-}
-
-function writeState(state: ShimState): void {
-  const path = statePath();
-  recordOwnedConfigPath(getConfigDir(), path);
-  if (!existsSync(getConfigDir())) mkdirSync(getConfigDir(), { recursive: true });
-  writeFileSync(path, JSON.stringify(state, null, 2) + "\n", "utf8");
-}
-
-/** Git-Bash accepts `C:/...` but not backslashed paths inside sh scripts. */
-function gitBashPath(path: string): string {
-  return path.replace(/\\/g, "/");
-}
-
-function writeShim(wrapperPath: string, realCodexPath: string): void {
-  const { bun, bunRuntimeSource, cli } = cliEntry();
-  if (process.platform === "win32") {
-    const lower = wrapperPath.toLowerCase();
-    if (lower.endsWith(".ps1")) {
-      // UTF-8 BOM: Windows PowerShell 5.1 decodes BOM-less .ps1 files in the ANSI
-      // codepage, which mangles non-ASCII paths embedded in the shim.
-      writeFileSync(wrapperPath, `\uFEFF${buildWindowsPowerShellCodexShim(realCodexPath, bun, cli, bunRuntimeSource)}`, "utf8");
-    } else if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-      writeFileSync(wrapperPath, buildWindowsCodexShim(realCodexPath, bun, cli, bunRuntimeSource), "utf8");
-    } else {
-      // Extensionless Git-Bash sh launcher: sh shim with forward-slash paths.
-      writeFileSync(
-        wrapperPath,
-        buildUnixCodexShim(gitBashPath(realCodexPath), gitBashPath(bun), gitBashPath(cli), bunRuntimeSource, gitBashPath(serviceApiTokenFilePath())),
-        "utf8",
-      );
-    }
-  } else {
-    writeFileSync(wrapperPath, buildUnixCodexShim(realCodexPath, bun, cli, bunRuntimeSource), "utf8");
-    chmodSync(wrapperPath, 0o755);
-  }
-}
-
-function stateFiles(state: ShimState): ShimFileState[] {
-  return state.wrappers?.length
-    ? state.wrappers
-    : [{ wrapperPath: state.wrapperPath, originalPath: state.originalPath, backupPath: state.backupPath }];
+  if (errors.length > 0) throw new AggregateError(errors, "Codex shim install validation rollback failed");
 }
 
 function primaryState(files: ShimFileState[]): ShimState {
-  const first = files[0];
+  const first = files[0]!;
   return { platform: process.platform, ...first, wrappers: files };
 }
 
@@ -674,7 +352,7 @@ function replaceOwnedBackup(sourcePath: string, backupPath: string): void {
   }
 }
 
-function refreshShimFile(file: ShimFileState): boolean {
+function refreshShimFile(file: ShimFileState, runtime: DurableBunRuntime): boolean {
   if (file.preserveOnly) {
     if (existsSync(file.originalPath) && !isShim(file.originalPath)) {
       replaceOwnedBackup(file.originalPath, file.backupPath);
@@ -684,18 +362,52 @@ function refreshShimFile(file: ShimFileState): boolean {
   }
   if (existsSync(file.wrapperPath) && !isShim(file.wrapperPath)) {
     if (file.wrapperPath !== file.originalPath) return false;
-    replaceOwnedBackup(file.wrapperPath, file.backupPath);
-    writeShim(file.wrapperPath, file.realPath ?? file.backupPath);
-    return true;
+    const replacement = stableShimPathProbe(file.wrapperPath);
+    if (!replacement) return false;
+    return applyGuardedRefreshTransaction([{
+      file,
+      expectedReplacement: replacement.fingerprint,
+      sourcePath: file.wrapperPath,
+    }], undefined, undefined, runtime);
   }
   if (!existsSync(file.wrapperPath) && existsSync(file.backupPath)) {
-    writeShim(file.wrapperPath, file.realPath ?? file.backupPath);
+    writeShim(file.wrapperPath, file.realPath ?? file.backupPath, runtime);
+    const writtenWrapper = stableShimPathProbe(file.wrapperPath);
+    if (!writtenWrapper || !writtenWrapper.prefix.includes(SHIM_MARKER)) {
+      return false;
+    }
+    let unsafe: UnixShimProbeResult = null;
+    let probeError: Error | null = null;
+    try {
+      unsafe = probeUnixShimFiles([file]);
+    } catch (error) {
+      probeError = error instanceof Error ? error : new Error(String(error));
+    }
+    const currentWrapper = stableShimPathProbe(file.wrapperPath);
+    const wrapperChangedDuringProbe = !currentWrapper
+      || !sameFingerprint(currentWrapper.fingerprint, writtenWrapper.fingerprint);
+    if (unsafe !== null || probeError || wrapperChangedDuringProbe) {
+      if (currentWrapper && sameFingerprint(currentWrapper.fingerprint, writtenWrapper.fingerprint)) {
+        unlinkSync(file.wrapperPath);
+      }
+      if (probeError) throw probeError;
+      return false;
+    }
     return true;
   }
   if (file.originalPath !== file.wrapperPath && existsSync(file.originalPath) && existsSync(file.wrapperPath) && isShim(file.wrapperPath)) {
     replaceOwnedBackup(file.originalPath, file.backupPath);
-    writeShim(file.wrapperPath, file.realPath ?? file.backupPath);
+    writeShim(file.wrapperPath, file.realPath ?? file.backupPath, runtime);
     return true;
+  }
+  // An owned Windows wrapper from an older template revision (e.g. one that loads the service
+  // token before honoring OCX_SHIM_BYPASS) is replaced over the same backing launcher through an
+  // ownership-checked stage-and-link transaction that never clobbers a concurrent replacement.
+  if (process.platform === "win32" && existsSync(file.wrapperPath) && isShim(file.wrapperPath) && hasUsableBackingPath(file)) {
+    const probe = stableShimPathProbe(file.wrapperPath);
+    if (probe && probe.prefix.includes(SHIM_MARKER) && !isCurrentShimProbe(probe, "win32")) {
+      return refreshObsoleteWindowsShim(file.wrapperPath, probe, () => windowsShimContent(file.wrapperPath, file.realPath ?? file.backupPath, runtime));
+    }
   }
   return false;
 }
@@ -709,157 +421,13 @@ interface GuardedRefreshOperation {
 interface GuardedRefreshJournalEntry {
   operation: GuardedRefreshOperation;
   stagedOldBackupPath?: string;
+  movedReplacementFingerprint?: ShimPathFingerprint;
   replacementMovedToBackup: boolean;
+  writtenWrapperFingerprint?: ShimPathFingerprint;
   wrapperWriteStarted: boolean;
 }
 
 let guardedRefreshTransactionId = 0;
-
-interface ShimRestoreLock {
-  release(): void;
-}
-
-interface ShimRestoreLockRecord {
-  version: 1;
-  token: string;
-  pid: number;
-  createdAt: number;
-}
-
-interface ShimRestoreLockSnapshot {
-  record: ShimRestoreLockRecord;
-  ownerPath: string;
-  lockIdentity: Pick<Stats, "dev" | "ino">;
-  fingerprint: ShimPathFingerprint;
-}
-
-function restoreLockPath(): string {
-  return join(getConfigDir(), "codex-shim.autorestore.lock");
-}
-
-function sameFileIdentity(left: Pick<Stats, "dev" | "ino">, right: Pick<Stats, "dev" | "ino">): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
-}
-
-function readShimRestoreLockSnapshot(path: string): ShimRestoreLockSnapshot | null {
-  let lockIdentity: Stats;
-  let entries: string[];
-  try {
-    lockIdentity = lstatSync(path);
-    if (!lockIdentity.isDirectory()) return null;
-    entries = readdirSync(path);
-  } catch {
-    return null;
-  }
-  if (entries.length !== 1 || !entries[0].endsWith(".json")) return null;
-  const ownerPath = join(path, entries[0]);
-  const probe = stableShimPathProbe(ownerPath);
-  if (!probe || probe.fingerprint.kind !== "file" || probe.fingerprint.size > 4096) return null;
-  try {
-    const value = JSON.parse(probe.prefix) as Partial<ShimRestoreLockRecord>;
-    if (value.version !== 1 || typeof value.token !== "string" || value.token.length === 0
-      || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0
-      || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return null;
-    if (entries[0] !== `${value.token}.json`) return null;
-    const currentLockIdentity = lstatSync(path);
-    if (!currentLockIdentity.isDirectory() || !sameFileIdentity(lockIdentity, currentLockIdentity)) return null;
-    return {
-      record: value as ShimRestoreLockRecord,
-      ownerPath,
-      lockIdentity,
-      fingerprint: probe.fingerprint,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function sameShimRestoreLock(left: ShimRestoreLockSnapshot, right: ShimRestoreLockSnapshot): boolean {
-  return left.record.token === right.record.token
-    && sameFileIdentity(left.lockIdentity, right.lockIdentity)
-    && sameFingerprint(left.fingerprint, right.fingerprint);
-}
-
-function reclaimStaleRestoreLock(path: string, beforeDelete?: () => void): boolean {
-  const observed = readShimRestoreLockSnapshot(path);
-  if (!observed) return false;
-  const createdAt = Math.max(observed.record.createdAt, observed.fingerprint.mtimeMs);
-  if (Date.now() - createdAt <= CODEX_SHIM_RESTORE_LOCK_STALE_MS) return false;
-  if (isProcessAlive(observed.record.pid)) return false;
-  const current = readShimRestoreLockSnapshot(path);
-  if (!current || !sameShimRestoreLock(observed, current)) return false;
-  beforeDelete?.();
-  try {
-    // The token is part of the owner filename. Even if the lock directory is
-    // replaced after the comparison, this unlink cannot target a successor's
-    // differently named owner record.
-    unlinkSync(observed.ownerPath);
-    rmdirSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function tryAcquireShimRestoreLock(beforeStaleDelete?: () => void): ShimRestoreLock | null {
-  const dir = getConfigDir();
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = restoreLockPath();
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    let fd: number | null = null;
-    let identity: Stats | null = null;
-    let createdDirectory = false;
-    const record: ShimRestoreLockRecord = {
-      version: 1,
-      token: `${process.pid}-${Date.now()}-${randomUUID()}`,
-      pid: process.pid,
-      createdAt: Date.now(),
-    };
-    const ownerPath = join(path, `${record.token}.json`);
-    try {
-      mkdirSync(path, { mode: 0o700 });
-      createdDirectory = true;
-      fd = openSync(ownerPath, "wx", 0o600);
-      identity = fstatSync(fd);
-      writeFileSync(fd, `${JSON.stringify(record)}\n`, "utf8");
-      identity = fstatSync(fd);
-      let released = false;
-      return {
-        release(): void {
-          if (released) return;
-          released = true;
-          try { closeSync(fd!); } catch { /* stale recovery handles an uncertain lock */ }
-          try {
-            const current = readShimRestoreLockSnapshot(path);
-            if (identity && current && current.record.token === record.token
-              && sameFileIdentity(identity, current.fingerprint)) {
-              unlinkSync(ownerPath);
-              rmdirSync(path);
-            }
-          } catch { /* stale recovery handles release failures */ }
-        },
-      };
-    } catch (error) {
-      if (fd !== null) {
-        try { closeSync(fd); } catch { /* best-effort close before ownership cleanup */ }
-        try {
-          const current = readShimRestoreLockSnapshot(path);
-          if (identity && current && current.record.token === record.token
-            && sameFileIdentity(identity, current.fingerprint)) {
-            unlinkSync(ownerPath);
-            rmdirSync(path);
-          }
-        } catch { /* leave an uncertain lock for stale recovery */ }
-      } else if (createdDirectory) {
-        try { rmdirSync(path); } catch { /* another owner exists or cleanup is uncertain */ }
-      }
-      if (fileErrorCode(error) !== "EEXIST") throw error;
-      if (attempt === 0 && reclaimStaleRestoreLock(path, beforeStaleDelete)) continue;
-      return null;
-    }
-  }
-  return null;
-}
 
 function planGuardedRefreshTransaction(
   files: readonly ShimFileState[],
@@ -901,14 +469,35 @@ function rollbackGuardedRefresh(journal: readonly GuardedRefreshJournalEntry[]):
     }
   };
   for (const entry of [...journal].reverse()) {
+    let sourceOccupied = false;
     attempt(() => {
-      if (entry.wrapperWriteStarted && existsSync(entry.operation.file.wrapperPath)) {
+      const wrapper = stableShimPathProbe(entry.operation.file.wrapperPath);
+      // No marker-text fallback: the markers are public, so a concurrent updater's
+      // wrapper carries them too. No recorded inode identity means not ours.
+      const ownsWrapper = entry.wrapperWriteStarted
+        && wrapper !== null
+        && entry.writtenWrapperFingerprint !== undefined
+        && sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint);
+      if (ownsWrapper) {
         unlinkSync(entry.operation.file.wrapperPath);
+      } else {
+        try {
+          lstatSync(entry.operation.sourcePath);
+          sourceOccupied = true;
+        } catch (error) {
+          if (fileErrorCode(error) !== "ENOENT") sourceOccupied = true;
+        }
       }
     });
     attempt(() => {
       if (entry.replacementMovedToBackup && existsSync(entry.operation.file.backupPath)) {
-        renameSync(entry.operation.file.backupPath, entry.operation.sourcePath);
+        const movedReplacement = stableShimPathProbe(entry.operation.file.backupPath);
+        if (!movedReplacement || !entry.movedReplacementFingerprint
+          || !sameFingerprint(movedReplacement.fingerprint, entry.movedReplacementFingerprint)) {
+          throw new Error("Codex shim guarded refresh backup changed during rollback");
+        }
+        if (sourceOccupied) unlinkSync(entry.operation.file.backupPath);
+        else renameSync(entry.operation.file.backupPath, entry.operation.sourcePath);
       }
     });
     attempt(() => {
@@ -924,10 +513,13 @@ function applyGuardedRefreshTransaction(
   operations: readonly GuardedRefreshOperation[],
   beforeGuardedRefresh?: (wrapperPath: string, index: number) => void,
   commitState?: () => void,
+  runtime?: DurableBunRuntime,
 ): boolean {
   const journal: GuardedRefreshJournalEntry[] = [];
   let applyError: Error | null = null;
   let fingerprintMismatch = false;
+  let unsafeLauncher = false;
+  let wrapperChangedDuringProbe = false;
   const transactionId = `${process.pid}-${++guardedRefreshTransactionId}`;
 
   for (const [index, operation] of operations.entries()) {
@@ -951,15 +543,43 @@ function applyGuardedRefreshTransaction(
       }
       renameSync(operation.sourcePath, operation.file.backupPath);
       entry.replacementMovedToBackup = true;
+      const movedReplacement = stableShimPathProbe(operation.file.backupPath);
+      if (!movedReplacement) throw new Error("Codex shim guarded refresh could not fingerprint the staged launcher");
+      entry.movedReplacementFingerprint = movedReplacement.fingerprint;
       entry.wrapperWriteStarted = true;
-      writeShim(operation.file.wrapperPath, operation.file.realPath ?? operation.file.backupPath);
+      const writtenInode = writeShim(operation.file.wrapperPath, operation.file.realPath ?? operation.file.backupPath, runtime);
+      // Claim our own partial write before the hook can fail (see fresh install).
+      entry.writtenWrapperFingerprint = ownedWrapperFingerprint(operation.file.wrapperPath, writtenInode);
+      codexShimGuardedWriteHookForTests?.();
+      // Re-check: unset means a concurrent writer owns the path now, so rollback
+      // must leave it alone.
+      entry.writtenWrapperFingerprint = ownedWrapperFingerprint(operation.file.wrapperPath, writtenInode);
+      if (!entry.writtenWrapperFingerprint && !writtenInode) {
+        throw new Error("Codex shim guarded refresh could not fingerprint the generated wrapper");
+      }
     } catch (error) {
       applyError = error instanceof Error ? error : new Error(String(error));
       break;
     }
   }
 
-  if (!fingerprintMismatch && !applyError && commitState) {
+  if (!fingerprintMismatch && !applyError) {
+    try {
+      unsafeLauncher = probeUnixShimFiles(operations.map(operation => operation.file)) !== null;
+    } catch (error) {
+      applyError = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+
+  if (!fingerprintMismatch && !applyError && !unsafeLauncher) {
+    wrapperChangedDuringProbe = journal.some(entry => {
+      const wrapper = stableShimPathProbe(entry.operation.file.wrapperPath);
+      return !wrapper || !entry.writtenWrapperFingerprint
+        || !sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint);
+    });
+  }
+
+  if (!fingerprintMismatch && !applyError && !unsafeLauncher && !wrapperChangedDuringProbe && commitState) {
     try {
       commitState();
     } catch (error) {
@@ -967,7 +587,7 @@ function applyGuardedRefreshTransaction(
     }
   }
 
-  if (fingerprintMismatch || applyError) {
+  if (fingerprintMismatch || applyError || unsafeLauncher || wrapperChangedDuringProbe) {
     const rollbackErrors = rollbackGuardedRefresh(journal);
     if (applyError || rollbackErrors.length > 0) {
       throw new AggregateError(
@@ -990,10 +610,211 @@ function applyGuardedRefreshTransaction(
   return true;
 }
 
-function installCodexShimInternal(options: InstallCodexShimInternalOptions): { installed: boolean; message: string } {
-  const existing = readState();
+interface ObsoleteUnixShimJournalEntry {
+  file: ShimFileState;
+  stagedWrapperPath: string;
+  priorWrapperFingerprint: ShimPathFingerprint;
+  backingFingerprint: ShimPathFingerprint;
+  writtenWrapperFingerprint?: ShimPathFingerprint;
+  wrapperWriteStarted: boolean;
+}
+
+function rollbackObsoleteUnixShimRefresh(journal: readonly ObsoleteUnixShimJournalEntry[]): Error[] {
+  const errors: Error[] = [];
+  const attempt = (operation: () => void): void => {
+    try {
+      operation();
+    } catch (error) {
+      errors.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+  for (const entry of [...journal].reverse()) {
+    attempt(() => {
+      const wrapper = stableShimPathProbe(entry.file.wrapperPath);
+      const ownsWrapper = entry.wrapperWriteStarted
+        && wrapper !== null
+        && (entry.writtenWrapperFingerprint
+          ? sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint)
+          : wrapper.prefix.includes(UNIX_SHIM_REVISION_MARKER));
+      if (ownsWrapper) unlinkSync(entry.file.wrapperPath);
+    });
+    attempt(() => {
+      if (!existsSync(entry.stagedWrapperPath)) return;
+      if (existsSync(entry.file.wrapperPath)) unlinkSync(entry.stagedWrapperPath);
+      else renameSync(entry.stagedWrapperPath, entry.file.wrapperPath);
+    });
+  }
+  return errors;
+}
+
+type ObsoleteUnixShimRefreshResult =
+  | { installed: true; message: string }
+  | { installed: false; deferred: boolean; message: string };
+
+function refreshObsoleteUnixShims(files: readonly ShimFileState[], runtime?: DurableBunRuntime): ObsoleteUnixShimRefreshResult {
+  if (process.platform === "win32") {
+    return { installed: false, deferred: false, message: "Codex autostart shim is already current." };
+  }
+  const candidates = files.filter(file => {
+    if (file.preserveOnly || file.wrapperPath !== file.originalPath || !existsSync(file.wrapperPath)) return false;
+    const probe = stableShimPathProbe(file.wrapperPath);
+    return probe !== null && probe.prefix.includes(SHIM_MARKER) && !isCurrentUnixShimProbe(probe);
+  });
+  if (candidates.length === 0) {
+    return { installed: false, deferred: true, message: "Codex autostart shim upgrade deferred because tracked launchers changed." };
+  }
+
+  const journal: ObsoleteUnixShimJournalEntry[] = [];
+  const transactionId = `${process.pid}-${randomUUID()}`;
+  let applyError: Error | null = null;
+  for (const [index, file] of candidates.entries()) {
+    const wrapper = stableShimPathProbe(file.wrapperPath);
+    const backing = stableShimPathProbe(file.backupPath);
+    if (!wrapper || !wrapper.prefix.includes(SHIM_MARKER) || isCurrentUnixShimProbe(wrapper) || !backing) {
+      applyError = new Error("Codex autostart shim upgrade inputs changed before regeneration");
+      break;
+    }
+    const entry: ObsoleteUnixShimJournalEntry = {
+      file,
+      stagedWrapperPath: `${file.wrapperPath}.upgrade-${transactionId}-${index}`,
+      priorWrapperFingerprint: wrapper.fingerprint,
+      backingFingerprint: backing.fingerprint,
+      wrapperWriteStarted: false,
+    };
+    journal.push(entry);
+    try {
+      renameSync(file.wrapperPath, entry.stagedWrapperPath);
+      const stagedWrapper = stableShimPathProbe(entry.stagedWrapperPath);
+      if (!stagedWrapper
+        || !sameFingerprintAfterRename(stagedWrapper.fingerprint, entry.priorWrapperFingerprint)) {
+        throw new Error("Codex autostart shim upgrade could not fingerprint the staged wrapper");
+      }
+      entry.wrapperWriteStarted = true;
+      const writtenInode = writeShim(file.wrapperPath, file.realPath ?? file.backupPath, runtime);
+      const writtenWrapper = stableShimPathProbe(file.wrapperPath);
+      if (!writtenWrapper || !isCurrentUnixShimProbe(writtenWrapper)) {
+        throw new Error("Codex autostart shim upgrade could not fingerprint the regenerated wrapper");
+      }
+      // Identity is the inode we created; a replacement that landed since the
+      // rename leaves this unset so rollback treats the file as someone else's.
+      entry.writtenWrapperFingerprint = ownedWrapperFingerprint(file.wrapperPath, writtenInode);
+    } catch (error) {
+      applyError = error instanceof Error ? error : new Error(String(error));
+      break;
+    }
+  }
+
+  let unsafe: UnixShimProbeResult = null;
+  let probeError: Error | null = null;
+  if (!applyError) {
+    try {
+      unsafe = probeUnixShimFiles(candidates);
+    } catch (error) {
+      probeError = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  const changedDuringProbe = !applyError && !probeError && journal.some(entry => {
+    const wrapper = stableShimPathProbe(entry.file.wrapperPath);
+    const backing = stableShimPathProbe(entry.file.backupPath);
+    return !wrapper || !entry.writtenWrapperFingerprint
+      || !sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint)
+      || !backing || !sameFingerprint(backing.fingerprint, entry.backingFingerprint);
+  });
+
+  if (applyError || probeError || changedDuringProbe) {
+    const rollbackErrors = rollbackObsoleteUnixShimRefresh(journal);
+    if (applyError || probeError || rollbackErrors.length > 0) {
+      throw new AggregateError(
+        [...(applyError ? [applyError] : []), ...(probeError ? [probeError] : []), ...rollbackErrors],
+        "Codex autostart shim upgrade failed",
+      );
+    }
+    return { installed: false, deferred: true, message: "Codex autostart shim upgrade deferred because tracked launchers changed." };
+  }
+
+  if (unsafe) {
+    const cleanupErrors: Error[] = [];
+    for (const entry of [...journal].reverse()) {
+      try {
+        const wrapper = stableShimPathProbe(entry.file.wrapperPath);
+        if (!wrapper || !entry.writtenWrapperFingerprint
+          || !sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint)) {
+          throw new Error("Codex autostart shim upgrade lost wrapper ownership before removal");
+        }
+        const backing = stableShimPathProbe(entry.file.backupPath);
+        if (!backing || !sameFingerprint(backing.fingerprint, entry.backingFingerprint)) {
+          throw new Error("Codex autostart shim upgrade backing launcher changed before restoration");
+        }
+        unlinkSync(entry.file.wrapperPath);
+        renameSync(entry.file.backupPath, entry.file.originalPath);
+        if (existsSync(entry.stagedWrapperPath)) unlinkSync(entry.stagedWrapperPath);
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, "Codex autostart shim upgrade safety removal failed");
+    }
+    if (existsSync(statePath())) unlinkSync(statePath());
+    return {
+      installed: false,
+      deferred: false,
+      message: "Removed an obsolete Codex autostart shim because its saved launcher failed current validation. The original launcher was restored; reinstall Codex as a concrete executable before enabling codexAutoStart.",
+    };
+  }
+
+  const cleanupErrors: Error[] = [];
+  for (const entry of journal) {
+    try {
+      if (existsSync(entry.stagedWrapperPath)) unlinkSync(entry.stagedWrapperPath);
+    } catch (error) {
+      cleanupErrors.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+  if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Codex autostart shim upgrade cleanup failed");
+  return {
+    installed: true,
+    message: `Upgraded Codex autostart shim at ${candidates.map(file => file.wrapperPath).join(", ")} and validated the saved launcher.`,
+  };
+}
+
+type InstallResult = { installed: boolean; message: string; refused?: boolean };
+
+function installCodexShimInternal(options: InstallCodexShimInternalOptions): InstallResult {
+  const read = readStateResult();
+  // A record that is present but unreadable is not "no record": a fresh install would overwrite it.
+  if (read.present && !read.state) return { installed: false, refused: true, message: legacyShimManualRestoreMessage(read.warning ? "the shim record is unsafe to read" : "the shim record is unreadable", statePath()) };
+  const legacy = read.state ? checkLegacyShimRecord(read.state) : null;
+  if (legacy && !legacy.ok) return { installed: false, refused: true, message: legacyShimManualRestoreMessage(legacy.reason, statePath()) };
+  const release = setLegacyShimMutationGuard(legacy);
+  try { return installCodexShimFromState(options, read.state); } finally { release(); }
+}
+
+function installCodexShimFromState(options: InstallCodexShimInternalOptions, existing: ShimState | null): InstallResult {
+  const filesBefore = existing ? stateFiles(existing) : [];
+  if (filesBefore.length > 0 && filesBefore.every(file => {
+    if (file.preserveOnly) return existsSync(file.backupPath) && !existsSync(file.originalPath);
+    const probe = stableShimPathProbe(file.wrapperPath);
+    return hasUsableBackingPath(file) && probe !== null && isHealthyShimProbe(probe, process.platform)
+      && (process.platform !== "win32" || isCurrentShimProbe(probe, "win32"));
+  })) {
+    return { installed: false, message: "Codex autostart shim is already installed." };
+  }
+  const runtime = options.runtime ?? Object.freeze({ ...(options.selectRuntime ?? durableBunRuntime)() });
+  if (!options.runtimeAdmitted) {
+    const configDir = (options.configDir ?? getConfigDir)();
+    (options.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { rootWasAbsent: !existsSync(configDir) });
+  }
   if (existing) {
     const files = stateFiles(existing);
+    if (!options.expectedReplacements && process.platform !== "win32") {
+      const hasObsoleteShim = files.some(file => {
+        if (file.preserveOnly) return false;
+        const probe = stableShimPathProbe(file.wrapperPath);
+        return probe !== null && probe.prefix.includes(SHIM_MARKER) && !isCurrentUnixShimProbe(probe);
+      });
+      if (hasObsoleteShim) return refreshObsoleteUnixShims(files);
+    }
     if (options.expectedReplacements) {
       const operations = planGuardedRefreshTransaction(files, options.expectedReplacements);
       if (!operations || operations.length === 0) {
@@ -1015,7 +836,7 @@ function installCodexShimInternal(options: InstallCodexShimInternalOptions): { i
           throw writeError;
         }
       };
-      if (!applyGuardedRefreshTransaction(operations, options.beforeGuardedRefresh, commitState)) {
+      if (!applyGuardedRefreshTransaction(operations, options.beforeGuardedRefresh, commitState, runtime)) {
         return { installed: false, message: "Codex shim auto-restore deferred because tracked launchers changed." };
       }
       return {
@@ -1024,7 +845,13 @@ function installCodexShimInternal(options: InstallCodexShimInternalOptions): { i
       };
     }
     let refreshed = false;
-    for (const file of files) refreshed = refreshShimFile(file) || refreshed;
+    for (const file of files) refreshed = refreshShimFile(file, runtime) || refreshed;
+    // A Windows refresh that refused to publish over a concurrent replacement is not a success.
+    if (process.platform === "win32" && files.some(file => {
+      if (file.preserveOnly) return false;
+      const probe = stableShimPathProbe(file.wrapperPath);
+      return !probe || !probe.prefix.includes(SHIM_MARKER) || !isCurrentShimProbe(probe, "win32");
+    })) return { installed: false, message: "Codex shim refresh deferred because a tracked launcher changed during the refresh." };
     const allInstalled = files.every(file => file.preserveOnly
       ? existsSync(file.backupPath) && !existsSync(file.originalPath)
       : existsSync(file.wrapperPath)
@@ -1056,13 +883,116 @@ function installCodexShimInternal(options: InstallCodexShimInternalOptions): { i
       return originalPath ? [{ wrapperPath: originalPath, originalPath, backupPath: backupPathFor(originalPath) }] : null;
     })();
   if (!targets) return { installed: false, message: lastShimDiscoveryError ?? "Could not find a codex executable on PATH." };
+  // The writer obeys the rules every later restore checks, so it never records a layout it would refuse.
+  const fresh = checkLegacyShimRecord(primaryState(targets));
+  const freshProblem = fresh.ok ? legacyShimFreshLaunchersProblem(fresh.files, fresh.resolvedDirectory) : fresh.reason;
+  if (!fresh.ok || freshProblem) return { installed: false, refused: true, message: `Refusing to install the Codex autostart shim: ${freshProblem}.` };
+  setLegacyShimMutationGuard(fresh); // released with the caller's guard
 
   for (const target of targets) {
     if (existsSync(target.backupPath)) return { installed: false, message: `Refusing to overwrite existing backup: ${target.backupPath}` };
   }
+  const freshJournal: FreshShimInstallJournalEntry[] = [];
+  let freshApplyError: Error | null = null;
   for (const target of targets) {
-    if (existsSync(target.originalPath)) renameSync(target.originalPath, target.backupPath);
-    if (!target.preserveOnly) writeShim(target.wrapperPath, target.realPath ?? target.backupPath);
+    const entry: FreshShimInstallJournalEntry = {
+      target,
+      originalMovedToBackup: false,
+      wrapperWriteStarted: false,
+    };
+    freshJournal.push(entry);
+    try {
+      if (existsSync(target.originalPath)) {
+        renameSync(target.originalPath, target.backupPath);
+        entry.originalMovedToBackup = true;
+        // Metadata-only, and before the content probe: an empty or otherwise
+        // unprobeable launcher must still be restorable during rollback.
+        //
+        // Only Unix reaches the rollback path (Windows rethrows freshApplyError
+        // without rolling back), so only Unix may treat a missing fingerprint as
+        // fatal. Throwing here on Windows would abort AFTER the original moved,
+        // stranding the launcher at its backup path with nothing to restore it.
+        const movedOriginalFingerprint = shimPathFingerprint(target.backupPath);
+        if (movedOriginalFingerprint) entry.movedOriginalFingerprint = movedOriginalFingerprint;
+        if (process.platform !== "win32") {
+          if (!movedOriginalFingerprint) {
+            throw new Error("Codex shim fresh install could not fingerprint the staged launcher");
+          }
+          const movedOriginal = stableShimPathProbe(target.backupPath);
+          // A content probe still runs where it can, purely as a consistency
+          // check: disagreement means the file moved under us mid-install.
+          if (movedOriginal && !sameFingerprint(movedOriginal.fingerprint, movedOriginalFingerprint)) {
+            throw new Error("Codex shim fresh install staged launcher changed while being fingerprinted");
+          }
+        }
+      }
+      if (!target.preserveOnly) {
+        entry.wrapperWriteStarted = true;
+        const writtenInode = writeShim(target.wrapperPath, target.realPath ?? target.backupPath, runtime);
+        entry.writtenWrapperInode = writtenInode;
+        codexShimFreshWriteHookForTests?.();
+        if (process.platform !== "win32") {
+          if (!writtenInode) throw new Error("Codex shim fresh install could not fingerprint the generated wrapper");
+          entry.writtenWrapperFingerprint = ownedWrapperFingerprint(target.wrapperPath, writtenInode);
+        }
+      }
+    } catch (error) {
+      freshApplyError = error instanceof Error ? error : new Error(String(error));
+      break;
+    }
+  }
+  if (process.platform !== "win32") {
+    if (freshApplyError) {
+      try {
+        rollbackFreshShimInstall(freshJournal);
+      } catch (rollbackError) {
+        throw new AggregateError([freshApplyError, rollbackError], "Codex shim installation and rollback failed");
+      }
+      throw freshApplyError;
+    }
+    let unsafe: UnixShimProbeResult = null;
+    let probeError: Error | null = null;
+    try {
+      unsafe = probeUnixShimFiles(targets);
+    } catch (error) {
+      probeError = error instanceof Error ? error : new Error(String(error));
+    }
+    if (probeError) {
+      try {
+        rollbackFreshShimInstall(freshJournal);
+      } catch (rollbackError) {
+        throw new AggregateError([probeError, rollbackError], "Codex shim probe and install rollback failed");
+      }
+      throw probeError;
+    }
+    const wrapperChangedDuringProbe = freshJournal.some(entry => {
+      if (entry.target.preserveOnly) return false;
+      const wrapper = stableShimPathProbe(entry.target.wrapperPath);
+      return !wrapper || !entry.writtenWrapperFingerprint
+        || !sameFingerprint(wrapper.fingerprint, entry.writtenWrapperFingerprint);
+    });
+    if (unsafe || wrapperChangedDuringProbe) {
+      rollbackFreshShimInstall(freshJournal);
+      const reason = wrapperChangedDuringProbe
+        ? "the generated wrapper changed during its validation probe"
+        : unsafe === "recursive"
+        ? "the saved launcher resolved back to the generated shim"
+        : unsafe === "timeout"
+          ? `the saved launcher did not finish --version within ${CODEX_SHIM_INSTALL_PROBE_TIMEOUT_MS}ms`
+          : unsafe === "descendants"
+            ? "the saved launcher left background descendants running after --version"
+            : unsafe !== null && typeof unsafe === "object"
+              ? `the saved launcher's probe process group could not be terminated cleanly [phase=${unsafe.phase}; code=${unsafe.code}; status=${unsafe.status ?? "none"}; signal=${unsafe.signal}]`
+              : "the saved launcher failed its --version probe";
+      return {
+        installed: false,
+        message: wrapperChangedDuringProbe
+          ? `Refusing Codex autostart shim because ${reason}. The concurrent launcher was preserved, and your previous launcher was kept alongside it as \`<codex>.opencodex-real\`; retry after the Codex update finishes, and remove that backup once you are satisfied the launcher on PATH is the one you want.`
+          : `Refusing Codex autostart shim because ${reason}. The original launcher was restored; reinstall Codex as a concrete executable before enabling codexAutoStart.`,
+      };
+    }
+  } else if (freshApplyError) {
+    throw freshApplyError;
   }
   writeState(primaryState(targets));
   return {
@@ -1071,11 +1001,45 @@ function installCodexShimInternal(options: InstallCodexShimInternalOptions): { i
   };
 }
 
-export function installCodexShim(): { installed: boolean; message: string } {
-  return installCodexShimInternal({ allowFreshInstall: true });
+export function installCodexShim(deps: RuntimePreflightDeps = {}): { installed: boolean; message: string; refused?: boolean; runnable?: boolean } {
+  if (process.platform !== "win32") return installUnixOverlay(findCodexOnPath, lastCodexDiscoveryError);
+  const gate = beginCodexCliSelectionParentWrite();
+  if (!gate.entered) return { installed: false, refused: true, message: "codex_cli_selection_busy" };
+  try { return installCodexShimInternal({ ...deps, allowFreshInstall: true }); }
+  finally { gate.exit(); }
 }
 
-export function autoRestoreCodexShim(options: {
+export async function installCodexShimAsync(deps: RuntimePreflightDeps = {}): Promise<ReturnType<typeof installCodexShim>> {
+  try { return await withCodexCliSelectionParentWriteAsync(() => installCodexShim(deps)); }
+  catch (error) {
+    if (error instanceof CodexCliSelectionMutationBusyError) return { installed: false, refused: true, message: error.message };
+    throw error;
+  }
+}
+export async function autoRestoreCodexShimAsync(options: Parameters<typeof autoRestoreCodexShim>[0]): Promise<CodexShimAutoRestoreResult> {
+  try { return await withCodexCliSelectionParentWriteAsync(() => autoRestoreCodexShim(options)); }
+  catch (error) {
+    if (error instanceof CodexCliSelectionMutationBusyError) return { status: "deferred", message: error.message };
+    throw error;
+  }
+}
+export async function uninstallCodexShimAsync(): Promise<ReturnType<typeof uninstallCodexShim>> {
+  try { return await withCodexCliSelectionParentWriteAsync(uninstallCodexShim); }
+  catch (error) {
+    if (error instanceof CodexCliSelectionMutationBusyError) return { removed: false, message: error.message };
+    throw error;
+  }
+}
+
+export function autoRestoreCodexShim(options: Parameters<typeof autoRestoreWindowsCodexShim>[0]): CodexShimAutoRestoreResult {
+  if (process.platform !== "win32") return autoRestoreUnixOverlay(options);
+  const gate = beginCodexCliSelectionParentWrite();
+  if (!gate.entered) return { status: "deferred", message: "codex_cli_selection_busy" };
+  try { return autoRestoreWindowsCodexShim(options); }
+  finally { gate.exit(); }
+}
+
+function autoRestoreWindowsCodexShim(options: RuntimePreflightDeps & {
   enabled: () => boolean;
   stabilitySleep?: (ms: number) => void;
   /** Narrow deterministic seam used to hold the interprocess lock in tests. */
@@ -1089,46 +1053,100 @@ export function autoRestoreCodexShim(options: {
   const state = stateRead.state;
   if (!state) {
     if (stateRead.warning) return { status: "ineligible", message: stateRead.warning };
-    return { status: existsSync(statePath()) ? "ineligible" : "not-installed" };
+    return { status: stateRead.present ? "ineligible" : "not-installed" };
   }
   if (state.platform !== process.platform) return { status: "ineligible" };
+  const legacy = checkLegacyShimRecord(state);
+  if (!legacy.ok) return { status: "ineligible", message: legacyShimManualRestoreMessage(legacy.reason, statePath()) };
 
   const files = stateFiles(state);
   const replacementProbes = new Map<string, StableShimPathProbe>();
+  const obsoleteShimProbes = new Map<string, StableShimPathProbe>();
   const seen = new Set<string>();
-  let healthyCount = 0;
+  const currentShimProbes = new Map<string, StableShimPathProbe>();
   for (const file of files) {
     if (seen.has(file.wrapperPath)) return { status: "ineligible" };
     seen.add(file.wrapperPath);
     if (file.preserveOnly) {
-      if (!existsSync(file.backupPath) || existsSync(file.originalPath)) return { status: "ineligible" };
+      if (!existsSync(file.backupPath) || existsSync(file.originalPath)) {
+        return { status: "ineligible", message: destroyedShimMessage(file) };
+      }
       continue;
     }
-    if (!existsSync(file.wrapperPath) || !hasUsableBackingPath(file)) return { status: "ineligible" };
+    if (!existsSync(file.wrapperPath) || !hasUsableBackingPath(file)) {
+      return { status: "ineligible", message: destroyedShimMessage(file) };
+    }
     const probe = stableShimPathProbe(file.wrapperPath);
     if (!probe) return { status: "deferred" };
     if (probe.prefix.includes(SHIM_MARKER)) {
-      if (!isHealthyShimProbe(probe, state.platform)) return { status: "ineligible" };
-      healthyCount += 1;
+      if (!isHealthyShimProbe(probe, state.platform)) {
+        return { status: "ineligible", message: destroyedShimMessage(file) };
+      }
+      if (!isCurrentShimProbe(probe, state.platform)) {
+        obsoleteShimProbes.set(file.wrapperPath, probe);
+        continue;
+      }
+      currentShimProbes.set(file.wrapperPath, probe);
       continue;
+    }
+    // A surviving backup would otherwise let the replacement path below wrap the
+    // version manager's NEW binary as a fresh original — the same adoption the
+    // missing-backup case refuses, arriving through the back door.
+    if (isVersionManagerOwnedCodexPath(file.wrapperPath)) {
+      return { status: "ineligible", message: destroyedShimMessage(file) };
     }
     replacementProbes.set(file.wrapperPath, probe);
   }
 
-  if (replacementProbes.size === 0) return { status: "healthy" };
+  if (replacementProbes.size === 0 && obsoleteShimProbes.size === 0) return { status: "healthy" };
   if (!options.enabled()) return { status: "disabled" };
-  if (files.length > 1 && healthyCount > 0) {
+  // Windows current + obsolete siblings (a partial revision upgrade) resume: only the obsolete
+  // wrappers are refreshed, so a transient publish failure cannot block recovery forever.
+  const revisionOnlyMix = state.platform === "win32" && replacementProbes.size === 0;
+  if (files.length > 1 && ((currentShimProbes.size > 0 && !revisionOnlyMix) || (replacementProbes.size > 0 && obsoleteShimProbes.size > 0))) {
     return {
       status: "deferred",
       message: "Codex shim auto-restore deferred because tracked launcher siblings are in a mixed shim/replacement state.",
     };
   }
 
+  const runtime = Object.freeze({ ...(options.selectRuntime ?? durableBunRuntime)() });
+  try {
+    const configDir = (options.configDir ?? getConfigDir)();
+    (options.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { rootWasAbsent: !existsSync(configDir) });
+  } catch (error) {
+    if (error instanceof RuntimePreflightError) return { status: "deferred", message: error.message };
+    throw error;
+  }
   const lock = tryAcquireShimRestoreLock(options.beforeStaleRestoreLockDelete);
   if (!lock) return { status: "deferred" };
   try {
     options.afterRestoreLockAcquired?.();
     (options.stabilitySleep ?? Bun.sleepSync)(CODEX_SHIM_REPLACEMENT_STABLE_MS);
+    if (obsoleteShimProbes.size > 0) {
+      for (const [path, firstProbe] of obsoleteShimProbes) {
+        const secondProbe = stableShimPathProbe(path);
+        if (!secondProbe || isCurrentShimProbe(secondProbe, state.platform)
+          || !sameStableShimPathProbe(firstProbe, secondProbe)) return { status: "deferred" };
+      }
+      if (state.platform === "win32") {
+        // Recheck after the lock and the stability sleep, immediately before the wrappers are rewritten.
+        const recheck = checkLegacyShimRecord(state);
+        if (!recheck.ok) return { status: "ineligible", message: legacyShimManualRestoreMessage(recheck.reason, statePath()) };
+        const realFor = (path: string) => { const file = files.find(entry => entry.wrapperPath === path)!; return file.realPath ?? file.backupPath; };
+        const release = setLegacyShimMutationGuard(recheck);
+        try {
+          return refreshAdmittedWindowsShims(obsoleteShimProbes, currentShimProbes, path => windowsShimContent(path, realFor(path), runtime))
+            ? { status: "restored", message: `Upgraded Codex autostart shim at ${[...obsoleteShimProbes.keys()].join(", ")}.` } : { status: "deferred" };
+        } finally { release(); }
+      }
+      const result = refreshObsoleteUnixShims(files);
+      return result.installed
+        ? { status: "restored", message: result.message }
+        : result.deferred
+          ? { status: "deferred", message: result.message }
+          : { status: "ineligible", message: result.message };
+    }
     const expectedReplacements = new Map<string, ShimPathFingerprint>();
     for (const [path, firstProbe] of replacementProbes) {
       const secondProbe = stableShimPathProbe(path);
@@ -1137,28 +1155,64 @@ export function autoRestoreCodexShim(options: {
       expectedReplacements.set(path, secondProbe.fingerprint);
     }
     const result = installCodexShimInternal({
+      runtime, runtimeAdmitted: true,
       allowFreshInstall: false,
       expectedReplacements,
       beforeGuardedRefresh: options.beforeGuardedRefresh,
     });
     return result.installed
       ? { status: "restored", message: result.message }
-      : { status: "deferred" };
+      : result.refused ? { status: "ineligible", message: result.message } : { status: "deferred" };
   } finally {
     lock.release();
   }
 }
 
-export function uninstallCodexShim(): { removed: boolean; message: string } {
-  const state = readState();
-  if (!state) return { removed: false, message: "Codex autostart shim is not installed." };
-  const files = stateFiles(state);
-  for (const file of files) {
-    if (file.preserveOnly) continue;
-    if (existsSync(file.wrapperPath) && isShim(file.wrapperPath)) unlinkSync(file.wrapperPath);
+export function uninstallCodexShim(): { removed: boolean; message: string; refused?: boolean } {
+  if (process.platform !== "win32") return uninstallUnixCodexShim();
+  const gate = beginCodexCliSelectionParentWrite();
+  if (!gate.entered) return { removed: false, message: "codex_cli_selection_busy" };
+  try { return uninstallWindowsCodexShim(); }
+  finally { gate.exit(); }
+}
+
+let legacyUninstallStepHookForTests: ((step: "unlink" | "rename", index: number) => void) | null = null;
+/** @internal Runs before each uninstall mutation, after validation; lets tests change the filesystem there. */
+export function setLegacyShimUninstallStepHookForTests(hook: typeof legacyUninstallStepHookForTests): void {
+  legacyUninstallStepHookForTests = hook;
+}
+
+function uninstallWindowsCodexShim(): { removed: boolean; message: string; refused?: boolean } {
+  const read = readStateResult();
+  const refused = (reason: string, partial = false) => ({ removed: false, refused: true, message: legacyShimManualRestoreMessage(reason, statePath(), partial) });
+  if (!read.state) return read.present ? refused(read.warning ? "the shim record is unsafe to read" : "the shim record is unreadable") : { removed: false, message: "Codex autostart shim is not installed." };
+  if (read.state.mode !== undefined || read.state.platform !== "win32") {
+    // Another platform's record (a config directory shared with WSL) names no Windows launcher.
+    if (existsSync(statePath())) unlinkSync(statePath());
+    return { removed: true, message: "Codex autostart shim record from another platform removed; no launcher file was changed." };
   }
-  for (const file of files) {
-    if (existsSync(file.backupPath) && !existsSync(file.originalPath)) renameSync(file.backupPath, file.originalPath);
+  const checked = checkLegacyShimRecord(read.state);
+  if (!checked.ok) return refused(checked.reason);
+  const { files, recordedDirectory, resolvedDirectory, directoryIdentity } = checked;
+  if (resolvedDirectory !== null) {
+    const api = hostShimPathApi();
+    const at = (path: string) => api.join(resolvedDirectory, api.basename(path));
+    // Act only inside the directory that was validated, and only while it still resolves there.
+    const stillValid = () => legacyShimDirectoryUnchanged(recordedDirectory, resolvedDirectory, directoryIdentity)
+      && legacyShimFilesProblem(files, resolvedDirectory) === null;
+    let step = 0;
+    for (const [index, file] of files.entries()) {
+      legacyUninstallStepHookForTests?.("unlink", index);
+      if (!stillValid()) return refused("the launcher directory changed during removal", step > 0);
+      const wrapper = at(file.wrapperPath);
+      if (existsSync(wrapper) && isShim(wrapper)) { unlinkSync(wrapper); step++; }
+    }
+    for (const [index, file] of files.entries()) {
+      legacyUninstallStepHookForTests?.("rename", index);
+      if (!stillValid()) return refused("the launcher directory changed during removal", step > 0);
+      const backup = at(file.backupPath), original = at(file.originalPath);
+      if (existsSync(backup) && !existsSync(original)) { renameSync(backup, original); step++; }
+    }
   }
   if (existsSync(statePath())) unlinkSync(statePath());
   return { removed: true, message: `Codex autostart shim removed. Restored ${files.map(f => f.originalPath).join(", ")}.` };
@@ -1167,49 +1221,4 @@ export function uninstallCodexShim(): { removed: boolean; message: string } {
 /** True if a Codex autostart shim is currently installed (state file present). */
 export function isCodexShimInstalled(): boolean {
   return diagnoseCodexShim().installed;
-}
-
-export interface CodexShimDiagnostic {
-  installed: boolean;
-  healthy: boolean;
-  summary: string;
-}
-
-/** Structured, secret-free shim state for CLI/GUI lifecycle diagnostics. */
-export function diagnoseCodexShim(): CodexShimDiagnostic {
-  const state = readState();
-  if (!state) {
-    if (existsSync(statePath())) {
-      return {
-        installed: true,
-        healthy: false,
-        summary: `Codex autostart shim state is invalid or corrupt at ${statePath()}. Reinstall or remove the shim.`,
-      };
-    }
-    return {
-      installed: false,
-      healthy: false,
-      summary: "Codex autostart shim is not installed.",
-    };
-  }
-  const files = stateFiles(state);
-  const healthy = files.length > 0 && files.every(file => file.preserveOnly
-    ? existsSync(file.backupPath) && !existsSync(file.originalPath)
-    : existsSync(file.wrapperPath)
-      && (existsSync(file.backupPath) || (file.realPath ? existsSync(file.realPath) : false))
-      && isHealthyShim(file.wrapperPath, state.platform));
-  const summary = files.map(file => {
-    const wrapper = existsSync(file.wrapperPath)
-      ? isShim(file.wrapperPath)
-        ? "shim present"
-        : "present but not an opencodex shim"
-      : "missing";
-    const backup = existsSync(file.backupPath) ? "present" : "missing";
-    return `Codex autostart shim: wrapper ${wrapper} at ${file.wrapperPath}; original backup ${backup} at ${file.backupPath}.`;
-  }).join("\n");
-  return { installed: true, healthy, summary };
-}
-
-export function codexShimStatus(): string {
-  return diagnoseCodexShim().summary;
 }
