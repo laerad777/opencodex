@@ -411,11 +411,10 @@ credential nor binding enters report JSON. Provider reports capture auth mode, a
 
 `src/providers/quota-routing-cache.ts` rechecks the live single key, effective authentication,
 static credential headers and key-pool size. Unknown, invalid, future or 30-minute-old evidence
-cannot rank or veto a provider. `src/combos/resolve.ts` uses that same scoped getter for selection,
-reset-window ordering and catalog inactivity. Changing a key, destination or adapter invalidates
-the old binding; restoring the same configuration may reuse still-fresh evidence. Account admission,
-cooldowns and response-driven retry retain [structured-code provenance](transports/responses-combo-boundaries.md#upstream-account-quota-exhaustion-failover); free-tier validation prose is not provider-wide exhaustion.
-An already-cancelled Combo selection returns no target, without changing round-robin state or reserving a cooldown reprobe.
+cannot rank or veto a provider. `src/combos/resolve.ts` uses that getter for selection, reset-window ordering and catalog inactivity.
+Already-cancelled Combo selection returns no target without advancing round-robin state or reserving a cooldown reprobe.
+Changing a key, destination or adapter invalidates the old binding; restoring the same configuration may reuse still-fresh evidence.
+Account admission, cooldowns and response-driven retry retain [structured-code provenance](transports/responses-combo-boundaries.md#upstream-account-quota-exhaustion-failover); free-tier validation prose is not provider-wide exhaustion.
 Per-key selection in `src/providers/quota-key-accounts.ts` and `src/providers/key-failover.ts` uses the producer's inference projection, bound to each key and rechecked against current authentication and destination. Display retains Synthetic search and Mistral budgets; missing proof, expired evidence and failed probes are unknown for selection, while bounded last-good display survives transient failure. Selection never probes.
 The management quota DTO keeps Combo editing aligned with scoped inference evidence;
 see [Combo editor routing quota](dashboard-and-usage.md#combo-editor-routing-quota). JEV separately reads bounded loaded-only advisory snapshots, never this credential-resolving getter; publication, opt-in and privacy follow [loaded advisory quota](providers/jev-decision.md#loaded-advisory-quota).
