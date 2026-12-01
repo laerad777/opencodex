@@ -19,6 +19,9 @@ Other choice fields, tool calls and usage survive. Unsupported blocks fail throu
 error policy. Tests: `tests/adapters/openai/openai-chat-mistral-policy.test.ts` and
 `tests/responses/chat-native-mistral-content.test.ts`.
 
+Mistral pacing reads Retry-After as seconds or an HTTP-date. Date-like strings outside the HTTP
+grammar do not set a deadline, even when a minute counter reaches zero.
+
 The paired budget and subscription probes in `src/providers/quota/vendor-probes-key.ts` produce
 display-only API and Vibe budgets, including for per-key quota selection in `src/providers/key-failover.ts`.
 Measured windows keep stable API and Vibe labels for reset identity and carry amounts and the

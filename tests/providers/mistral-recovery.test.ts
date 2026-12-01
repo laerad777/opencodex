@@ -234,6 +234,22 @@ describe("Mistral observed budget pacing", () => {
     ...(retryAfter === undefined ? {} : { "retry-after": retryAfter }),
   });
 
+  test.each([
+    ["X-RateLimit-Remaining-Req-Minute", "0", "17", [17_000]],
+    ["X-RateLimit-Remaining-Tokens-Minute", "0", "Thu, 01 Jan 1970 00:00:17 GMT", [17_000]],
+    ["X-RateLimit-Remaining-Tokens-Minute", "0", "1970-01-01T00:00:17Z", []],
+    ["X-RateLimit-Remaining-Req-Minute", "0", "Fri, 01 Jan 1970 00:00:17 GMT", []],
+    ["X-RateLimit-Remaining-Tokens-Minute", "0", undefined, []],
+    ["X-RateLimit-Remaining-Req-Minute", "0junk", "17", []],
+    ["X-RateLimit-Remaining-Tokens-Month", "0", "17", []],
+  ] as const)("%s=%s with Retry-After %s only holds on valid minute pressure and time", async (name, count, advice, expected) => {
+    const { pacing, waits } = fixture();
+    const response = new Response(null, { headers: { [name]: count, ...(advice === undefined ? {} : { "ReTrY-AfTeR": advice }) } });
+    pacing.observe("fixture", response.headers, response.status);
+    (await pacing.acquire("fixture"))();
+    expect(waits).toEqual(expected);
+  });
+
   test("uses each account's advertised budget without a fixed million-token ceiling", async () => {
     const { pacing, waits } = fixture();
     pacing.observe("higher-tier", budget("6000000", "1200000"));

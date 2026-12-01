@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { OcxProviderConfig } from "../types";
+import { parseHttpDate } from "../lib/http-date";
 import { isEgressTransparentExecutor, markEgressTransparentExecutor } from "../lib/provider-egress";
 import { isPassiveKeyTransparent, markPassiveKeyTransparent, markPassiveKeyDeferred, PASSIVE_KEY_SEND } from "../lib/passive-key-fetch-proof";
 import { inheritTlsContextProof, markTlsContextTransparentExecutor } from "../lib/tls-context-proof";
@@ -46,8 +47,12 @@ function count(headers: Headers, name: string): number | undefined {
 function retryDelay(headers: Headers, now: number): number | undefined {
   const raw = headers.get("retry-after")?.trim();
   if (!raw) return undefined;
-  const value = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now;
-  return Number.isFinite(value) ? Math.max(0, value) : undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const delay = Number(raw) * 1000;
+    return Number.isFinite(delay) ? delay : undefined;
+  }
+  const date = parseHttpDate(raw, now);
+  return date === undefined ? undefined : Math.max(0, date - now);
 }
 
 /** Classify measured refusal evidence only; never predict a future cache hit or token charge. */

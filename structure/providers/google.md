@@ -451,6 +451,7 @@ API already knows the type of what it stores, and a wrong guess is worse than no
 `ErrorInfo.metadata.quotaResetDelay`, then a retry or reset delay in the message, in protobuf or Go duration
 syntax (`30s`, `0.5s`, `1h2m3s`, at most 30 days; a zero delay does not block the fallbacks). An untyped detail's
 reason is kept apart and never used for account decisions.
+The bounded Antigravity 403/404 body retains the original RPC class for the request log when known; plain text and empty bodies carry no class.
 
 `src/adapters/google-errors.ts` lets structured reasons outrank prose: `QUOTA_EXHAUSTED` and
 `INSUFFICIENT_G1_CREDITS_BALANCE` are quota exhaustion on every Google label (not retried), and `RATE_LIMIT_EXCEEDED`
