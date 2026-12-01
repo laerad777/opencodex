@@ -44,6 +44,19 @@ describe("Google usage composition", () => {
     }
   });
 
+  test.each([
+    [{ promptTokenCount: "8", toolUsePromptTokenCount: 3, candidatesTokenCount: -1, thoughtsTokenCount: 4, cachedContentTokenCount: 0 },
+      { inputTokens: 3, outputTokens: 4, reasoningOutputTokens: 4, cachedInputTokens: 0 }],
+    [{ promptTokenCount: 1.5, candidatesTokenCount: "2", totalTokenCount: 9 }, undefined],
+    [{ promptTokenCount: Number.MAX_SAFE_INTEGER, candidatesTokenCount: 1 }, undefined],
+  ] as const)("buffered usage ignores invalid counters without losing the answer: %j", async (usageMetadata, usage) => {
+    const events = await buffered(providers.vertex!, {
+      candidates: [{ content: { parts: [{ text: "answer" }] }, finishReason: "STOP" }], usageMetadata,
+    });
+    expect(events).toContainEqual({ type: "text_delta", text: "answer" });
+    expect(last(events)).toEqual({ type: "done", usage });
+  });
+
   test("without thoughts or tool-use tokens the counts are unchanged", async () => {
     const events = await stream(providers["ai-studio"]!, [
       { candidates: [{ content: { parts: [{ text: "hi" }] } }] },

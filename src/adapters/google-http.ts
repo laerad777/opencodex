@@ -7,8 +7,9 @@ import { debugProviderDiagnosticLazy } from "../lib/debug";
 import { extractGoogleRetryAfterSeconds, hasGoogle429BodyRetryEvidence, isQuotaExhaustedBody, retryableGoogleStatus, safeGoogleHttpErrorMessage } from "./google-errors";
 import { repairGoogleInvalidRequestBodyWithReport } from "./google-wire-compiler";
 import type { GoogleToolSchemaPolicy, GoogleToolSchemaProfile } from "./google-tool-schema";
-import { normalizeUpstreamHttpErrorResponse, readDisplaySafeErrorPayloadText } from "./upstream-http-error";
+import { normalizeUpstreamHttpErrorResponse, parseUpstreamJsonPayload, readDisplaySafeErrorPayloadText } from "./upstream-http-error";
 import { readBoundedResponseBody } from "../lib/bounded-body";
+import { providerErrorTypeOf, withProviderFailureFacts } from "../lib/failure-detail";
 import { parseHttpDate } from "../lib/http-date";
 import { markAntigravityModelNotFound } from "./antigravity-refusal";
 import {
@@ -63,7 +64,7 @@ async function normalizeFinalGoogleError(label: string, res: Response, request: 
       status: res.status, statusText: res.statusText, headers,
     }));
     if (!signal?.aborted) markAntigravityModelNotFound(normalized, request.body, payloadText);
-    return normalized;
+    return withProviderFailureFacts(normalized, { type: providerErrorTypeOf(parseUpstreamJsonPayload(payloadText)) });
   }
   return normalizeUpstreamHttpErrorResponse(res, {
     signal,

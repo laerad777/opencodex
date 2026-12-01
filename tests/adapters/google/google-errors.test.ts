@@ -10,6 +10,43 @@ import {
   ANTIGRAVITY_TOS_VIOLATION_PREFIX,
 } from "../../../src/adapters/google-errors";
 import { adapterFailureFromMessage, classifyError } from "../../../src/lib/errors";
+import { fetchAntigravityWithRetry } from "../../../src/adapters/google-http";
+import { providerFailureDetailOf } from "../../../src/lib/failure-detail";
+
+describe("Antigravity HTTP error normalization", () => {
+  test.each([
+    [400, "INVALID_ARGUMENT", "invalid request"],
+    [401, "UNAUTHENTICATED", "authentication failed"],
+    [403, "PERMISSION_DENIED", "access denied (PERMISSION_DENIED)"],
+    [404, "NOT_FOUND", "invalid request"],
+    [408, "DEADLINE_EXCEEDED", "upstream error"],
+    [409, "ABORTED", "upstream error"],
+    [422, "INVALID_ARGUMENT", "invalid request"],
+    [429, "RESOURCE_EXHAUSTED", "rate limit exceeded"],
+    [500, "INTERNAL", "upstream error"],
+    [503, "UNAVAILABLE", "server overloaded"],
+  ] as const)("HTTP %i retains the RPC class %s after formatting", async (status, rpc, label) => {
+    const result = await fetchAntigravityWithRetry({ url: "https://fixture.invalid", method: "POST", headers: {}, body: "{}" }, {
+      executor: (async () => Response.json({ error: { status: rpc, message: "fixture detail" } },
+        { status, headers: { "Retry-After": "120" } })) as typeof fetch,
+    });
+    expect(result.status).toBe(status);
+    expect(await result.text()).toBe(`Antigravity ${label}: fixture detail`);
+    expect(providerFailureDetailOf(result)).toEqual({ type: rpc });
+  });
+
+  test.each([
+    [403, "edge refused request", "access denied: edge refused request"],
+    [404, "", "invalid request: HTTP 404"],
+  ] as const)("HTTP %i without an envelope does not invent a provider class", async (status, body, display) => {
+    const result = await fetchAntigravityWithRetry({ url: "https://fixture.invalid", method: "POST", headers: {}, body: "{}" }, {
+      executor: (async () => new Response(body, { status })) as typeof fetch,
+    });
+    expect(result.status).toBe(status);
+    expect(await result.text()).toBe(`Antigravity ${display}`);
+    expect(providerFailureDetailOf(result)).toBeUndefined();
+  });
+});
 
 describe("Google input token overflow", () => {
   for (const [label, format] of [["Antigravity", safeAntigravityHttpErrorMessage], ["Vertex", safeVertexHttpErrorMessage]] as const) {
