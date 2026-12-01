@@ -27,6 +27,14 @@ describe("workflow budget configuration", () => {
     });
   });
 
+  test("one invalid ceiling discards its entire disk block, not other settings", () => {
+    const candidate = { ...getDefaultConfig(), port: 2345, workflowBudget: { maxConcurrentChildren: 3, maxPhysicalSends: 0 } };
+    const parsed = configSchema.parse(candidate);
+    expect(parsed.port).toBe(2345);
+    expect(resolveWorkflowBudgetPolicy(parsed)).toEqual(DEFAULT_WORKFLOW_BUDGET_POLICY);
+    expect(configDiagnosticsFromRaw(JSON.stringify(candidate)).warnings?.join(" ")).toContain("workflowBudget ignored");
+  });
+
   test("invalid writes are refused while an invalid disk block falls back to the built-in ceilings", () => {
     for (const budget of invalid) {
       const candidate = { ...getDefaultConfig(), workflowBudget: budget };

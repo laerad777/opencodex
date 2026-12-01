@@ -25,6 +25,7 @@ SOCKS4 is rejected instead of being advertised as a working transport.
 exclusive `--socks5-off`. The start owner persists only an explicitly requested
 change; the off flag refuses to erase a non-SOCKS proxy. Invalid-address errors
 never echo user-supplied credentials, and status messages redact proxy URLs.
+Host-and-port shorthand must parse as a SOCKS5 URL, including a valid IPv6 literal when bracketed.
 The parser regression cases live in `tests/cli/start-args.test.ts`.
 The config CLI masks credential-bearing `proxy` URLs in show, get, and mutation output:
 userinfo is stripped while host and port stay visible, `direct` and credential-less values
