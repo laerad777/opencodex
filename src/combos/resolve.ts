@@ -905,9 +905,8 @@ export async function pickComboTargetWithWait(
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   },
 ): Promise<ComboPick | null> {
-  if (getCombo(config, comboId)?.quotaOnlyFallback) {
-    return options.abortSignal?.aborted ? null : pickComboTarget(config, comboId, options);
-  }
+  if (options.abortSignal?.aborted) return null;
+  if (getCombo(config, comboId)?.quotaOnlyFallback) return pickComboTarget(config, comboId, options);
   const now = options.now ?? Date.now();
   const excluded = new Set(options.exclude ?? []);
   const customEligible = options.eligible;

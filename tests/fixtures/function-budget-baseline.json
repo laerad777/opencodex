@@ -361,7 +361,7 @@
   "src/combos/jev-subscription-fallback.ts::jevSubscriptionExhaustionReceiptActive": {"lines":68,"branches":48},
   "src/combos/jev.ts::buildJevState": {"lines":70,"branches":49},
   "src/combos/resolve.ts::pickComboTarget": {"lines":123,"branches":47},
-  "src/combos/resolve.ts::pickComboTargetWithWait": {"lines":115,"branches":43},
+  "src/combos/resolve.ts::pickComboTargetWithWait": {"lines":114,"branches":43},
   "src/combos/types.ts::comboConfigIssues": {"lines":436,"branches":231},
   "src/combos/types.ts::normalizeComboConfig": {"lines":58,"branches":48},
   "src/config/atomic-write.ts::atomicWriteFileToTarget": {"lines":104,"branches":45},

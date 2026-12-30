@@ -43,6 +43,28 @@ beforeEach(() => {
 });
 
 describe("last-resort cooldown policy", () => {
+  test("an already-cancelled healthy selection cannot consume a round-robin turn", async () => {
+    const cfg = config({ strategy: "round-robin" });
+    const pick = await pickComboTargetWithWait(cfg, "free", {
+      waitForCooldownMs: 0, now: NOW, abortSignal: AbortSignal.abort(),
+    });
+    expect(pick).toBeNull();
+    expect(pickComboTarget(cfg, "free", { now: NOW })?.target.provider).toBe("a");
+  });
+
+  test.each([999, 1000])("an exhausted quota ladder cannot revisit a provider after %i ms", elapsed => {
+    const cfg = config({ cooldownWaitPolicy: undefined });
+    const exhausted = { status: 429, code: "insufficient_quota", cooldownScope: "provider" } as const;
+    const first = pickComboTarget(cfg, "free", { now: NOW })!;
+    const second = advanceComboAfterFailure(cfg, first, { ...exhausted, now: NOW, retryAfter: "1" })!;
+    const last = advanceComboAfterFailure(cfg, second, { ...exhausted, now: NOW + elapsed })!;
+    expect([first.target.provider, second.target.provider, last.target.provider]).toEqual(["a", "b", "c"]);
+    expect(advanceComboAfterFailure(cfg, last, { ...exhausted, now: NOW + elapsed })).toBeNull();
+    if (elapsed < 1000) expect(pickComboTarget(cfg, "free", { now: NOW + elapsed })).toBeNull();
+    expect(pickComboTarget(cfg, "free", { now: NOW + 1000 })?.target.provider).toBe("a");
+    expect(pickComboTarget(cfg, "free", { now: NOW + 1000, exclude: ["a/m1"] })).toBeNull();
+  });
+
   test("a healthy normal target is picked, as before", async () => {
     const cfg = config();
     const pick = await pickComboTargetWithWait(cfg, "free", {

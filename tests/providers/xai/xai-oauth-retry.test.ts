@@ -12,6 +12,20 @@ describe("xAI retry",()=>{
 });
 
 describe("xAI Retry-After handling",()=>{
+ test("successive throttles use their own delay and preserve the final provider error", async () => {
+  const calls = queue([
+   new Response(null, { status: 429, headers: { "Retry-After": "2" } }),
+   new Response(null, { status: 429 }),
+   Response.json({ error: "slow_down" }, { status: 429, headers: { "Retry-After": "5" } }),
+   ok(),
+  ]);
+  const delays: number[] = [];
+  await expect(postXaiToken("https://auth.example.invalid/token", body, undefined, {
+   sleep: async ms => { delays.push(ms); }, random: () => 0.5,
+  })).rejects.toMatchObject({ status: 429, oauthError: "slow_down", retryAfterMs: 5000 });
+  expect(delays).toEqual([2000, 250]);
+  expect(calls()).toBe(3);
+ });
  const ra=(value:string)=>new Response("",{status:429,headers:{"retry-after":value}});
  const WEEKDAYS=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"],MONTHS=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
  const hm=d=>`${String(d.getUTCHours()).padStart(2,"0")}:${String(d.getUTCMinutes()).padStart(2,"0")}:${String(d.getUTCSeconds()).padStart(2,"0")}`;

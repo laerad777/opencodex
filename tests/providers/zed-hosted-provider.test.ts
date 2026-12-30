@@ -155,42 +155,37 @@ describe("Zed Hosted AI provider", () => {
   });
 
   test("refreshes the short-lived LLM token on Zed expiry signals", async () => {
-    const calls: Array<{ request: Request; body: string }> = [];
-    const responses = [
-      jsonResponse({ default_organization_id: "org-1" }),
-      jsonResponse({ token: "llm-token-1" }),
-      new Response(JSON.stringify({ error: "expired" }), {
-        status: 401,
-        headers: { "x-zed-expired-token": "true" },
-      }),
-      jsonResponse({ token: "llm-token-2" }),
-      new Response("ok", { status: 200 }),
-    ];
-    globalThis.fetch = (async (input, init) => {
-      const request = new Request(input, init);
-      calls.push({ request, body: await request.clone().text() });
-      const response = responses.shift();
-      if (!response) throw new Error("unexpected Zed fetch");
-      return response;
-    }) as typeof globalThis.fetch;
-
-    const response = await zedLlmFetch(
-      { userId: "user-1", accessToken: "access-token" },
-      "/completions",
-      { fetchInit: { method: "POST", body: "{}" } },
-    );
-
-    expect(await response.text()).toBe("ok");
-    expect(calls.map(call => new URL(call.request.url).pathname)).toEqual([
-      "/client/users/me",
-      "/client/llm_tokens",
-      "/completions",
-      "/client/llm_tokens",
-      "/completions",
-    ]);
-    expect(calls[0]?.request.headers.get("authorization")).toBe("user-1 access-token");
-    expect(calls[2]?.request.headers.get("authorization")).toBe("Bearer llm-token-1");
-    expect(calls[4]?.request.headers.get("authorization")).toBe("Bearer llm-token-2");
+    for (const refreshTimesOut of [false, true]) {
+      const timeout = new DOMException("fixture deadline", "TimeoutError");
+      const userId = refreshTimesOut ? "user-2" : "user-1";
+      const responses = [jsonResponse({ default_organization_id: "org-1" }), jsonResponse({ token: "llm-token-1" }),
+        new Response(null, { status: 401, headers: { "x-zed-expired-token": "true" } }),
+        refreshTimesOut ? timeout : jsonResponse({ token: "llm-token-2" }), new Response("ok")];
+      const paths: string[] = [];
+      const completions: unknown[][] = [];
+      const body = JSON.stringify({ input: "fixture replay", stream: false });
+      const fetchFn = (async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        if (path === "/client/users/me") expect(request.headers.get("authorization")).toBe(`${userId} access-token`);
+        if (path === "/completions") completions.push([
+          request.headers.get("authorization"), request.method, request.headers.get("idempotency-key"), await request.text(),
+        ]);
+        const response = responses.shift();
+        if (!response || response instanceof Error) throw response ?? new Error("unexpected Zed fetch");
+        return response;
+      }) as typeof globalThis.fetch;
+      const result = zedLlmFetch({ userId, accessToken: "access-token" }, "/completions", {
+        fetchFn, fetchInit: { method: "POST", body, headers: { "Idempotency-Key": "fixture-turn" } },
+      });
+      const attempted = ["/client/users/me", "/client/llm_tokens", "/completions", "/client/llm_tokens"];
+      const original = ["Bearer llm-token-1", "POST", "fixture-turn", body];
+      if (refreshTimesOut) await expect(result).rejects.toBe(timeout);
+      else expect(await (await result).text()).toBe("ok");
+      expect(paths).toEqual(refreshTimesOut ? attempted : [...attempted, "/completions"]);
+      expect(completions).toEqual(refreshTimesOut ? [original] : [original, ["Bearer llm-token-2", "POST", "fixture-turn", body]]);
+    }
   });
 
   test("wraps the existing provider builders in Zed's completions envelope", async () => {
