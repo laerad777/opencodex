@@ -117,6 +117,15 @@ test("generated bodies are charged by the documented formula and never more than
   expect(containersOnly).toBe(1_500);
 });
 
+test("JSON sizing counts sparse slots as serialized nulls against byte and node budgets", () => {
+  const rows = new Array<string>(3);
+  rows[1] = "ok";
+  const bytes = Buffer.byteLength(JSON.stringify(rows));
+  expect(jsonUtf8Bytes(rows, bytes, { maxDepth: 1, maxNodes: 4 })).toBe(bytes);
+  expect(() => jsonUtf8Bytes(rows, bytes - 1)).toThrow(TranslatorBudgetExceededError);
+  expect(() => jsonUtf8Bytes(rows, bytes, { maxDepth: 1, maxNodes: 3 })).toThrow(RangeError);
+});
+
 test("changing the copy leaves the translated body as it was", () => {
   const body = { model: MODEL, input: [{ type: "message", content: [{ type: "input_text", text: "shared" }] }], tools: [{ parameters: { a: {} } }] };
   const budget = createTranslatorBudget();

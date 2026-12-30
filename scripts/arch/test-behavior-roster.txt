@@ -798,6 +798,7 @@
 2	JSON projection preserves incomplete %s with tools
 1	JSON projection rejects retained output overflow with the existing typed budget error
 1	JSON refusal charges joined surrogate bytes and rejects retained overflow
+1	JSON sizing counts sparse slots as serialized nulls against byte and node budgets
 1	JSON update keeps its original response shape
 1	JSON-to-SSE cancellation releases the existing translation budget
 1	JSON-to-SSE empty completion still terminates once
@@ -2718,6 +2719,7 @@
 1	a 429 key rotation does not clobber the hand edit
 1	a 429 moves each of many simultaneous conversations to an account that still has quota
 1	a 5 KiB original JSON model 404 cannot become trusted after Google normalization
+1	a 503 with Retry-After rejects the zero-output replacement without another send
 1	a 5xx and the login that follows it are counted once each
 1	a BOM-prefixed configured catalog refuses coordinator initialization
 1	a BOM-prefixed rollout record is indeterminate
@@ -5162,6 +5164,7 @@
 1	an HTTP fallback a socket callback starts still checks the request's Combo admission
 1	an HTTP send redirected to loopback dials directly, bypassing any proxy
 1	an HTTP turn on the same thread neither claims nor consumes a socket's retained ACP session
+1	an HTTP-date Retry-After delays the next send until an SSE response may open
 1	an HTTPS loopback URL is not treated as the local HTTP proxy
 1	an ID-only workspace never borrows the access token's plan
 1	an NSS directory stat failure reads as unknown without invoking certutil
@@ -6222,6 +6225,7 @@
 1	changes target identity when a parent symlink retargets without changing the path
 1	changing an alias updates a label matching the previous alias
 1	changing explicit pool validates candidates from the submitted pool, never the old pool
+1	changing or clearing a tilde home override does not retain the previous root
 1	changing the actual listener identity revokes a prior observation
 1	changing the copy leaves the translated body as it was
 1	chat identity: no chat lineage means off, nothing written
@@ -8631,6 +8635,7 @@
 1	native Chat releases retained request bytes after key reselection on replacement send
 1	native Chat replaces a zero-output mid-stream reset exactly once under the operator opt-in
 1	native Chat reuses its normal seed on a stable transient retry and retains both liabilities
+3	native Chat settles on the first terminal or invalid split record: %j
 1	native Child adapters materialize Grok and Desktop locally and keep the Claude launcher gate
 1	native Claude force has distinguishable identity and keeps authoritative context
 1	native Claude toggle reports an intercept startup refusal
@@ -9009,6 +9014,7 @@
 1	one h2 session holds eight SSE streams while an ordinary GET completes
 1	one held response cannot release another fixture
 1	one inspection shares a 6 s budget: slow successful reads pass, an exhausted budget is unknown
+1	one invalid workflow ceiling discards the disk block without changing other settings
 1	one listing reuses each provider's alias view and the next request observes fresh discovery
 1	one lock serializes a pending enable and a queued disable
 1	one malformed entry does not cost the other models their user mark
@@ -13999,6 +14005,9 @@
 1	does not modify already-complete Claude tool exchanges and handles consecutive exchanges uniquely
 1	handles nameless functionResponse positionally, avoids colliding with pre-existing call_1, and ignores non-Claude models
 1	synthesizes paired IDs for single and parallel tool calls while preserving existing IDs verbatim
+# Antigravity HTTP error normalization
+10	HTTP %i retains the RPC class %s after formatting
+2	HTTP %i without an envelope does not invent a provider class
 # Antigravity Multi-Signature History Stability (Mechanism ②)
 1	does not overwrite existing thoughtSignature provided by client
 1	handles interleaved repeated and distinct tool calls correctly
@@ -20858,6 +20867,7 @@
 1	thinking-only repair is policy-independent and carries no tool-schema report
 1	uses an explicit endpoint profile without changing compatible wire bytes
 # Google usage composition
+3	buffered usage ignores invalid counters without losing the answer: %j
 1	output tokens include thinking; input includes tool-use prompt tokens
 1	without thoughts or tool-use tokens the counts are unchanged
 # Google wire compiler
@@ -22700,6 +22710,7 @@
 # Mistral native Chat recovery
 1	an over-budget Retry-After reaches the caller without a replay
 # Mistral observed budget pacing
+7	%s=%s with Retry-After %s only holds on valid minute pressure and time
 1	a dated refusal without remaining counters holds later calls within their configured wait budget
 1	a shorter fresh delay never overrides an evicted identity's live deadline
 2	actual credential and model isolate %s budgets
@@ -44701,6 +44712,8 @@
 # last-resort cooldown policy
 1	a brief cooldown on the preferred target waits instead of taking the last resort
 1	a healthy normal target is picked, as before
+1	an already-cancelled healthy selection cannot consume a round-robin turn
+2	an exhausted quota ladder cannot revisit a provider after %i ms
 1	without the policy the last resort is taken immediately, as today
 # late re-sync publication (#8115)
 1	a busy convergence is retried while the generation is current
@@ -52946,6 +52959,7 @@
 1	strips trailing punctuation from captured URLs
 # parseStartOptions
 1	--socks5-off clears a saved SOCKS5 proxy
+1	a missing --port value is not treated as the following flag
 1	accepts an empty start argv
 1	accepts host:port and port-only SOCKS5 values
 1	defaults --socks5 to 127.0.0.1:10808
@@ -60098,6 +60112,8 @@
 1	routedProviderConfig preserves a gcp-sa marker in apiKey (usableResolvedApiKey pass-through)
 # routing a template alias
 1	a bare template alias routes to its native id, and so does the provider-qualified one
+1	an unknown qualifier stays in the model ID instead of claiming a bare template alias
+1	mixed-case template aliases preserve a model's native spelling and literal --fast suffix
 1	removing the template removes the alias at once
 1	two providers whose templates produce the same name: neither wins the bare name, each keeps its qualified one
 # routing adoption (#4550)
@@ -64375,7 +64391,10 @@
 1	repo-root helper resolves the package
 9	the layout rejects %s
 # text/event-stream decoder
+2	abort discards undelivered input: %j
+1	abort of an idle read does not flush a pending event as clean EOF
 1	admits 17 MiB and exact 32 MiB logical events while accounting source/value overlap
+2	decodes byte-split UTF-8 characters with %j framing
 1	default mode ignores comments and preserves the kind-less record shape
 1	dispatches the terminal record without a final newline or blank delimiter
 1	joins multiline data and accepts CRLF framing
@@ -69057,6 +69076,7 @@
 1	fractional Retry-After is honored
 1	hostile Retry-After vectors fall back to jitter
 1	past HTTP-date falls back to jitter
+1	successive throttles use their own delay and preserve the final provider error
 1	unparseable Retry-After falls back to jitter
 1	whitespace-padded seconds are honored
 # xAI abort handling
