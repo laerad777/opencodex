@@ -16,6 +16,21 @@ export type SseRecord =
 // Keep field inspection available without importing the streaming decoder budget.
 export { sseFieldValue, sseFieldOffset } from "./sse-fields";
 
+function utf8SliceBytes(value: string, start: number, end: number): number {
+  let bytes = 0;
+  for (let index = start; index < end; index++) {
+    const codePoint = value.codePointAt(index)!;
+    if (codePoint <= 0x7f) bytes += 1;
+    else if (codePoint <= 0x7ff) bytes += 2;
+    else if (codePoint <= 0xffff) bytes += 3;
+    else {
+      bytes += 4;
+      index += 1;
+    }
+  }
+  return bytes;
+}
+
 /**
  * Decode text/event-stream records across arbitrary fetch chunk boundaries.
  * CR, LF and CRLF terminate lines; a split CRLF is one delimiter.
@@ -51,21 +66,6 @@ export async function* decodeServerSentEvents(
   let dataLines: string[] = [];
   let dataLinesBytes = 0;
   const scope = { kind: "live_transient" as const };
-
-  const utf8SliceBytes = (value: string, start: number, end: number): number => {
-    let bytes = 0;
-    for (let index = start; index < end; index++) {
-      const codePoint = value.codePointAt(index)!;
-      if (codePoint <= 0x7f) bytes += 1;
-      else if (codePoint <= 0x7ff) bytes += 2;
-      else if (codePoint <= 0xffff) bytes += 3;
-      else {
-        bytes += 4;
-        index += 1;
-      }
-    }
-    return bytes;
-  };
 
   const linePrefixAfter = (sourceValue: string, start: number, end: number): string => {
     if (linePrefix.length >= 6) return linePrefix;
@@ -248,7 +248,7 @@ export async function* decodeServerSentEvents(
   };
 
   const consumeDecoded = async function* (
-    decoded: string,
+    decoded: string, flush = false,
   ): AsyncGenerator<ServerSentEvent | SseRecord> {
     let offset = 0;
     // Cached positions of the next CR and LF at or after `offset`, found with the native search so
@@ -269,7 +269,7 @@ export async function* decodeServerSentEvents(
       const newline = nextCr < 0 ? nextLf : nextLf < 0 ? nextCr : Math.min(nextCr, nextLf);
       if (newline < 0) {
         appendLine(decoded, offset, decoded.length);
-        return;
+        break;
       }
       appendLine(decoded, offset, newline);
       skipLineFeed = decoded[newline] === "\r";
@@ -280,14 +280,35 @@ export async function* decodeServerSentEvents(
         } finally {
           translatorBudget.releaseRetained(accepted.bytes, scope);
         }
+        if (signal?.aborted) return;
       }
       offset = newline + 1;
+    }
+    if (!flush || signal?.aborted) return;
+    const trailing = lineBuffer.length > 0 ? acceptLine() : undefined;
+    if (trailing) {
+      try {
+        yield trailing.record;
+      } finally {
+        translatorBudget.releaseRetained(trailing.bytes, scope);
+      }
+      if (signal?.aborted) return;
+    }
+    const finalRecord = dispatch();
+    if (finalRecord) {
+      try {
+        yield finalRecord.record;
+      } finally {
+        translatorBudget.releaseRetained(finalRecord.bytes, scope);
+      }
     }
   };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
+      // Cancellation also returns done; only clean EOF flushes the pending record.
+      if (signal?.aborted) return;
       if (value) {
         const sourceBytes = value.byteLength;
         const sourceReservation = translatorBudget.reserveTransient(sourceBytes, scope);
@@ -303,26 +324,7 @@ export async function* decodeServerSentEvents(
         }
       }
       if (!done) continue;
-      const finalDecoded = decoder.decode();
-      yield* consumeDecoded(finalDecoded);
-      if (lineBuffer.length > 0) {
-        const accepted = acceptLine();
-        if (accepted) {
-          try {
-            yield accepted.record;
-          } finally {
-            translatorBudget.releaseRetained(accepted.bytes, scope);
-          }
-        }
-      }
-      const finalRecord = dispatch();
-      if (finalRecord) {
-        try {
-          yield finalRecord.record;
-        } finally {
-          translatorBudget.releaseRetained(finalRecord.bytes, scope);
-        }
-      }
+      yield* consumeDecoded(decoder.decode(), true);
       break;
     }
   } finally {

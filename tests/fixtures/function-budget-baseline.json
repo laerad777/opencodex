@@ -397,7 +397,7 @@
   "src/lib/spend-reservation-journal.ts::parseSpendJournalRecord": {"lines":59,"branches":44},
   "src/lib/spend-reservation-ledger.ts::createSpendReservationLedger": {"lines":635,"branches":26},
   "src/lib/spend-reservation-ledger.ts::createSpendReservationLedger/evictScopes": {"lines":67,"branches":45},
-  "src/lib/sse-decoder.ts::decodeServerSentEvents": {"lines":274,"branches":15},
+  "src/lib/sse-decoder.ts::decodeServerSentEvents": {"lines":261,"branches":14},
   "src/lib/upstream-retry.ts::fetchWithResetRetry": {"lines":66,"branches":54},
   "src/lib/upstream-retry.ts::fetchWithTransientRetry": {"lines":96,"branches":43},
   "src/lib/windows-file-permissions.ts::parseWindowsSecurityDescriptor": {"lines":56,"branches":45},

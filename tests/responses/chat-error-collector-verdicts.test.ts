@@ -109,6 +109,34 @@ for (const scenario of ["empty", "mid-tool", "read-error", "policy-read-error", 
   expect(text).not.toContain(KEY);
 });
 
+test.each([
+  ["data: [DONE]\n\ndata: {broken\n\n", 200, "[DONE]"],
+  ["data: {broken\n\ndata: [DONE]\n\n", 502, "upstream_sse_invalid"],
+  ["data: {", 502, "upstream_sse_unterminated"],
+] as const)("native Chat settles on the first terminal or invalid split record: %j", async (tail, status, terminal) => {
+  const budget = createTestTranslatorBudget();
+  const encoder = new TextEncoder();
+  const statuses: number[] = [];
+  const input = new ReadableStream<Uint8Array>({ start(controller) {
+    controller.enqueue(encoder.encode(frame({ choices: [{ delta: { content: "visible prefix" } }] })));
+    controller.enqueue(encoder.encode(tail.slice(0, 6)));
+    controller.enqueue(encoder.encode(tail.slice(6)));
+    controller.close();
+  } });
+  try {
+    const stream = nativeChatSse(input, {
+      requestedModel: "fixture", translatorBudget: budget, signal: new AbortController().signal,
+      onUsage() {}, onTerminal(value) { statuses.push(value); },
+    });
+    const text = await new Response(stream).text();
+    expect(text).toContain("visible prefix");
+    expect(text).toContain(terminal);
+    expect(text).not.toContain("{broken");
+    expect(text.includes("[DONE]")).toBe(status === 200);
+    expect(statuses).toEqual([status]);
+  } finally { budget.dispose(); }
+});
+
 test("Chat preserves a structured veto after the native diagnostic was sanitized", async () => {
   const message = "Upstream reported a non-replayable failed completion.";
   for (const [status, expected] of [[503, 503], [200, 502], [undefined, 502]] as const) {
