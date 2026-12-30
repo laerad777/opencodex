@@ -135,6 +135,18 @@ describe("routing a template alias", () => {
     expect(routeModel(c, "CC/CC-beam-free")).toMatchObject({ providerName: "cc", modelId: "reflection/beam:free" });
   });
 
+  test("mixed-case template aliases preserve a model's native spelling and literal --fast suffix", () => {
+    const c = config(["vendor/Beam", "vendor/Beam--fast"]);
+    expect(routeModel(c, "cC/cc-bEam--FAST")).toMatchObject({ providerName: "cc", modelId: "vendor/Beam--fast" });
+  });
+
+  test("an unknown qualifier stays in the model ID instead of claiming a bare template alias", () => {
+    const c = config(["vendor/beam"]);
+    expect(routeModel(c, "unconfigured/CC-beam")).toMatchObject({
+      providerName: "other", modelId: "unconfigured/CC-beam", routeReason: "default-provider",
+    });
+  });
+
   test("removing the template removes the alias at once", () => {
     const c = config(["reflection/beam:free"]);
     delete c.providers.cc!.aliasTemplate;

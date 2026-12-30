@@ -16,6 +16,10 @@ describe("parseStartOptions", () => {
     expect(parseStartOptions(["--port", "8080"])).toEqual({ port: 8080 });
   });
 
+  test("a missing --port value is not treated as the following flag", () => {
+    expect(() => parseStartOptions(["--port", "--socks5-off"])).toThrow(/^Invalid port number$/);
+  });
+
   test("defaults --socks5 to 127.0.0.1:10808", () => {
     expect(parseStartOptions(["--socks5"])).toEqual({ socks5: DEFAULT_SOCKS5_PROXY });
   });
@@ -33,10 +37,9 @@ describe("parseStartOptions", () => {
   });
 
   test("parses --port and --socks5 together", () => {
-    expect(parseStartOptions(["--port", "10100", "--socks5"])).toEqual({
-      port: 10100,
-      socks5: DEFAULT_SOCKS5_PROXY,
-    });
+    const expected = { port: 65535, socks5: DEFAULT_SOCKS5_PROXY };
+    expect(parseStartOptions(["--port", "65535", "--socks5"])).toEqual(expected);
+    expect(parseStartOptions(["--socks5", "--port", "65535"])).toEqual(expected);
   });
 
   test("--socks5-off clears a saved SOCKS5 proxy", () => {
@@ -75,7 +78,7 @@ describe("normalizeSocks5", () => {
   });
 
   test("applies the same check to host:port values without a scheme", () => {
-    for (const value of ["my host:1080", "http//proxy:1080", "proxy/path:1080", "proxy?x:1080", "proxy#x:1080"]) {
+    for (const value of ["my host:1080", "http//proxy:1080", "proxy/path:1080", "proxy?x:1080", "proxy#x:1080", "[not-an-ip]:1080"]) {
       expect(() => normalizeSocks5(value)).toThrow("Invalid SOCKS5 address");
     }
     expect(normalizeSocks5("[::1]:1080")).toBe("socks5://[::1]:1080");
