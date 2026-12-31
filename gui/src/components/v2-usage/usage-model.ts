@@ -56,6 +56,9 @@ export interface UsageDay {
   measuredRequests?: number;
   reportedRequests?: number;
   totalTokens: number;
+  /** Combined All-scope day total when integer addition exceeds Number.MAX_SAFE_INTEGER or stays fractional. */
+  exactRequests?: number | string;
+  exactTotalTokens?: number | string;
   /** Newer proxies price each day; older ones omit it. */
   estimatedCostUsd?: number;
   models: UsageDayModel[];
@@ -252,6 +255,8 @@ function lastDays(days: UsageDay[], count: number): UsageDay[] {
       measuredRequests: d ? d.measuredRequests : 0,
       reportedRequests: d ? d.reportedRequests : 0,
       totalTokens: d?.totalTokens ?? 0,
+      ...(d?.exactRequests !== undefined ? { exactRequests: d.exactRequests } : {}),
+      ...(d?.exactTotalTokens !== undefined ? { exactTotalTokens: d.exactTotalTokens } : {}),
       ...(d?.estimatedCostUsd !== undefined ? { estimatedCostUsd: d.estimatedCostUsd } : {}),
       models: d?.models ?? [],
     });
@@ -270,12 +275,39 @@ export function formatCalendarDate(date: string, locale: Locale): string {
   return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(`${date}T12:00:00`));
 }
 
-export function dayDetail(day: Pick<UsageDay, "date" | "requests" | "totalTokens" | "measuredRequests" | "reportedRequests">, locale: Locale, t: TFn): string {
+export function dayPlotTokens(day: Pick<UsageDay, "totalTokens" | "exactTotalTokens">): number {
+  return typeof day.exactTotalTokens === "number" ? day.exactTotalTokens
+    : typeof day.exactTotalTokens === "string" ? Number(day.exactTotalTokens)
+      : day.totalTokens;
+}
+
+export function dayDetail(
+  day: Pick<UsageDay, "date" | "requests" | "totalTokens" | "exactRequests" | "exactTotalTokens" | "measuredRequests" | "reportedRequests">,
+  locale: Locale,
+  t: TFn,
+): string {
+  const requests = day.exactRequests !== undefined
+    ? formatExactCount(day.exactRequests, locale)
+    : day.requests;
+  const tokens = day.exactTotalTokens !== undefined
+    ? formatExactCount(day.exactTotalTokens, locale)
+    : formatOptionalTokens(tokenTotalOrUnknown(day), locale, t("usageV2.dayModelUnavailable"));
   return t("usage.chart.dayDetail", {
     date: formatCalendarDate(day.date, locale),
-    requests: day.requests,
-    tokens: formatOptionalTokens(tokenTotalOrUnknown(day), locale, t("usageV2.dayModelUnavailable")),
+    requests,
+    tokens,
   });
+}
+
+/** Exact integer display for All-scope counts that may exceed Number.MAX_SAFE_INTEGER. */
+export function formatExactCount(value: number | string, locale: string): string {
+  if (typeof value === "string") return new Intl.NumberFormat(locale).format(BigInt(value));
+  if (Number.isInteger(value)) {
+    return Number.isSafeInteger(value)
+      ? new Intl.NumberFormat(locale).format(value)
+      : new Intl.NumberFormat(locale).format(BigInt(value));
+  }
+  return new Intl.NumberFormat(locale).format(value);
 }
 
 /** Fixed-position style that keeps a chart tooltip inside the viewport gutters. */
@@ -327,6 +359,8 @@ export interface HeatmapCell {
   date: string;
   requests: number;
   totalTokens: number;
+  exactRequests?: number | string;
+  exactTotalTokens?: number | string;
   measuredRequests?: number;
   reportedRequests?: number;
   level: 0 | 1 | 2 | 3 | 4;
@@ -341,7 +375,7 @@ export interface Heatmap {
 }
 
 export function buildHeatmap(days: UsageDay[], customWindow = false): Heatmap {
-  const buckets = quantileBuckets(days.map(d => d.totalTokens));
+  const buckets = quantileBuckets(days.map(dayPlotTokens));
   if (customWindow) {
     const weeks: HeatmapCell[][] = [];
     const months: { month: number; col: number }[] = [];
@@ -371,8 +405,12 @@ export function buildHeatmap(days: UsageDay[], customWindow = false): Heatmap {
         lastMonthCol = weeks.length;
       }
       pad(weekday);
-      week.push({ date: day.date, requests: day.requests, totalTokens: day.totalTokens, measuredRequests: day.measuredRequests, reportedRequests: day.reportedRequests,
-        level: bucketLevel(day.totalTokens, buckets), dayOfWeek: weekday });
+      week.push({
+        date: day.date, requests: day.requests, totalTokens: day.totalTokens,
+        exactRequests: day.exactRequests, exactTotalTokens: day.exactTotalTokens,
+        measuredRequests: day.measuredRequests, reportedRequests: day.reportedRequests,
+        level: bucketLevel(dayPlotTokens(day), buckets), dayOfWeek: weekday,
+      });
     }
     if (week.length > 0) { pad(7); weeks.push(week); }
     return { weeks, months, buckets };
@@ -405,8 +443,10 @@ export function buildHeatmap(days: UsageDay[], customWindow = false): Heatmap {
       date: iso,
       requests: d?.requests ?? 0,
       totalTokens: d?.totalTokens ?? 0,
+      exactRequests: d?.exactRequests,
+      exactTotalTokens: d?.exactTotalTokens,
       measuredRequests: d ? d.measuredRequests : 0, reportedRequests: d ? d.reportedRequests : 0,
-      level: d ? bucketLevel(d.totalTokens, buckets) : 0,
+      level: d ? bucketLevel(dayPlotTokens(d), buckets) : 0,
       dayOfWeek: cursor.getDay(),
     });
     if (cursor.getDay() === 6) {

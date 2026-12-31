@@ -261,8 +261,8 @@ function UsageOriginView({ direct, ocx, range, customWindow, locale, t }: Origin
   const heatmap = useMemo(() => buildHeatmap(report.days, customWindow), [report.days, customWindow]);
   const activeDays = report.days.filter(day => day.requests > 0).length;
   const chartSummary = {
-    requests: typeof report.requests === "number" ? report.requests : Number.MAX_SAFE_INTEGER,
-    totalTokens: typeof report.totalTokens === "number" ? report.totalTokens : Number.MAX_SAFE_INTEGER,
+    requests: typeof report.requests === "number" ? report.requests : Number(report.requests),
+    totalTokens: typeof report.totalTokens === "number" ? report.totalTokens : Number(report.totalTokens),
   };
   const { days, nodes, models } = direct.reconciled;
   const nodesOmitted = !ocx && !nodes && direct.nodes.length === 0;

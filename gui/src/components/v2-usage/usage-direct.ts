@@ -90,23 +90,17 @@ function addExact(a: number, b: number): number | string {
 function withExactDayTotals(day: UsageDay, addRequests: number, addTokens: number): UsageDay {
   const requests = addExact(day.requests, addRequests);
   const totalTokens = addExact(day.totalTokens, addTokens);
-  if (typeof requests === "string" || typeof totalTokens === "string") {
-    // Day charts still need numeric fields; overflowed combined days keep the larger exact side
-    // and leave the exact All totals on the cards.
-    return {
-      ...day,
-      requests: typeof requests === "number" ? requests : day.requests,
-      totalTokens: typeof totalTokens === "number" ? totalTokens : day.totalTokens,
-      ...(day.measuredRequests === undefined ? {} : {
-        measuredRequests: typeof requests === "number" ? requests : day.measuredRequests,
-      }),
-    };
-  }
+  const plotRequests = typeof requests === "number" ? requests : Number(requests);
+  const plotTokens = typeof totalTokens === "number" ? totalTokens : Number(totalTokens);
   return {
     ...day,
-    requests,
-    totalTokens,
-    ...(day.measuredRequests === undefined ? {} : { measuredRequests: requests }),
+    requests: Number.isFinite(plotRequests) ? plotRequests : day.requests,
+    totalTokens: Number.isFinite(plotTokens) ? plotTokens : day.totalTokens,
+    exactRequests: requests,
+    exactTotalTokens: totalTokens,
+    ...(day.measuredRequests === undefined ? {} : {
+      measuredRequests: Number.isFinite(plotRequests) ? plotRequests : day.measuredRequests,
+    }),
   };
 }
 
@@ -148,16 +142,7 @@ export function usageOriginReport(direct: ExternalDirectReport, ocx: UsageRespon
   };
 }
 
-/** Exact integer display for All-scope cards that may exceed Number.MAX_SAFE_INTEGER. */
-export function formatExactCount(value: number | string, locale: string): string {
-  if (typeof value === "string") return new Intl.NumberFormat(locale).format(BigInt(value));
-  if (Number.isInteger(value)) {
-    return Number.isSafeInteger(value)
-      ? new Intl.NumberFormat(locale).format(value)
-      : new Intl.NumberFormat(locale).format(BigInt(value));
-  }
-  return new Intl.NumberFormat(locale).format(value);
-}
+export { formatExactCount } from "./usage-model";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

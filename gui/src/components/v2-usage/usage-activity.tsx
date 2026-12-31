@@ -6,7 +6,7 @@ import { formatTokens } from "../../format-tokens";
 import { SegmentedControl } from "@/components/ui-v2/segmented-control";
 import { cn } from "@/lib/utils";
 import {
-  formatOptionalTokens, tokenTotalOrUnknown, chartTipPosition, dayDetail, dayModelDisplayTokens, dayModelTokenCoverage, formatCalendarDate, niceCeiling,
+  dayPlotTokens, formatExactCount, formatOptionalTokens, tokenTotalOrUnknown, chartTipPosition, dayDetail, dayModelDisplayTokens, dayModelTokenCoverage, formatCalendarDate, niceCeiling,
   type Heatmap, type HeatmapCell, type UsageDay, type UsageSummaryTotals,
 } from "./usage-model";
 
@@ -30,7 +30,7 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
   const [pointer, setPointer] = useState<DayBarOwner | null>(null);
   const tipId = useId();
   const focusedDescriptionId = String(tipId) + String("focused");
-  const ceiling = niceCeiling(Math.max(0, ...bars.map(day => day.totalTokens)));
+  const ceiling = niceCeiling(Math.max(0, ...bars.map(dayPlotTokens)));
   const ticks = [ceiling, ceiling / 2, 0];
   const active = pointer ?? focused;
   const activeDay = bars.find(day => day.date === active?.date);
@@ -74,7 +74,8 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
             aria-label={t("usage.section.heatmap")}
           >
             {bars.map(day => {
-              const pct = Math.max(0, Math.min(100, (day.totalTokens / ceiling) * 100));
+              const plotTokens = dayPlotTokens(day);
+              const pct = Math.max(0, Math.min(100, (plotTokens / ceiling) * 100));
               const selected = active?.date === day.date;
               const isFocused = focused?.date === day.date;
               const describedBy = isFocused && !selected ? focusedDescriptionId : selected ? tipId : undefined;
@@ -107,16 +108,18 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
                   }}
                 >
                   <span className="absolute inset-x-0 inset-y-0 rounded-[4px] bg-transparent transition-colors group-hover:bg-surface-2/60" aria-hidden="true" />
-                  {few && day.totalTokens > 0 && (
+                  {few && plotTokens > 0 && (
                     <span className="daybar-count absolute left-1/2 -translate-x-1/2 text-[11px] font-medium text-fg-muted tabular-nums"
                       style={{ bottom: `calc(${pct}% + 4px)` }}>
-                      {formatTokens(day.totalTokens, locale)}
+                      {day.exactTotalTokens !== undefined
+                        ? formatExactCount(day.exactTotalTokens, locale)
+                        : formatTokens(day.totalTokens, locale)}
                     </span>
                   )}
                   <span
                     className={cn(
                       "relative block w-full max-w-12 rounded-t-[3px] transition-colors",
-                      day.totalTokens > 0 ? "min-h-[2px]" : "min-h-0",
+                      plotTokens > 0 ? "min-h-[2px]" : "min-h-0",
                       selected ? "bg-fg" : "bg-fg/70 group-hover:bg-fg",
                     )}
                     style={{ height: `${pct}%` }}
@@ -149,8 +152,16 @@ function DayBars({ bars, locale, t }: { bars: UsageDay[]; locale: Locale; t: TFn
         <UsageChartOverlay id={tipId} className="daybar-tip" anchor={active.anchor}>
           <div className="daybar-tip-date">{formatCalendarDate(activeDay.date, locale)}</div>
           <div className="daybar-tip-row">
-            <span>{t("usage.heatmap.tooltipRequests", { requests: activeDay.requests })}</span>
-            <span className="daybar-tip-val">{t("usage.heatmap.tooltipTokens", { tokens: formatOptionalTokens(tokenTotalOrUnknown(activeDay), locale, t("usageV2.dayModelUnavailable")) })}</span>
+            <span>{t("usage.heatmap.tooltipRequests", {
+              requests: activeDay.exactRequests !== undefined
+                ? formatExactCount(activeDay.exactRequests, locale)
+                : activeDay.requests,
+            })}</span>
+            <span className="daybar-tip-val">{t("usage.heatmap.tooltipTokens", {
+              tokens: activeDay.exactTotalTokens !== undefined
+                ? formatExactCount(activeDay.exactTotalTokens, locale)
+                : formatOptionalTokens(tokenTotalOrUnknown(activeDay), locale, t("usageV2.dayModelUnavailable")),
+            })}</span>
           </div>
           {activeDay.models.slice(0, 8).map(model => {
             const coverage = dayModelTokenCoverage(model);
@@ -293,8 +304,16 @@ function CalendarHeatmap({ heatmap, locale, t }: { heatmap: Heatmap; locale: Loc
         return (
           <UsageChartOverlay className="heatmap-tip" anchor={tip.anchor}>
             <div className="heatmap-tip-date">{formatCalendarDate(cell.date, locale)}</div>
-            <div className="heatmap-tip-val">{t("usage.heatmap.tooltipTokens", { tokens: formatOptionalTokens(tokenTotalOrUnknown(cell), locale, t("usageV2.dayModelUnavailable")) })}</div>
-            <div className="heatmap-tip-req muted">{t("usage.heatmap.tooltipRequests", { requests: cell.requests })}</div>
+            <div className="heatmap-tip-val">{t("usage.heatmap.tooltipTokens", {
+              tokens: cell.exactTotalTokens !== undefined
+                ? formatExactCount(cell.exactTotalTokens, locale)
+                : formatOptionalTokens(tokenTotalOrUnknown(cell), locale, t("usageV2.dayModelUnavailable")),
+            })}</div>
+            <div className="heatmap-tip-req muted">{t("usage.heatmap.tooltipRequests", {
+              requests: cell.exactRequests !== undefined
+                ? formatExactCount(cell.exactRequests, locale)
+                : cell.requests,
+            })}</div>
           </UsageChartOverlay>
         );
       })()}
