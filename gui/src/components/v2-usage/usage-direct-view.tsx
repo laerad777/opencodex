@@ -12,7 +12,10 @@ import { Button } from "@/components/ui-v2/button";
 import { SegmentedControl } from "@/components/ui-v2/segmented-control";
 import { UsageHeatmapPanel } from "./usage-activity";
 import { ShareBar, UsageWorkspaceSection } from "./usage-breakdown";
-import { OCX_SOURCE, usageOriginReport, type UsageOrigin, type UsageOriginModel, type UsageOriginReport, type UsageSourceRow } from "./usage-direct";
+import {
+  formatExactCount, OCX_SOURCE, usageOriginReport,
+  type UsageOrigin, type UsageOriginModel, type UsageOriginReport, type UsageSourceRow,
+} from "./usage-direct";
 import { Stat } from "./usage-metrics";
 import type { DirectUsageState } from "./use-direct-usage";
 import { buildHeatmap, formatCalendarDate, reportBars, type Range, type UsageResponse } from "./usage-model";
@@ -45,8 +48,9 @@ export function UsageOriginControl({ origin, onOrigin, t }: { origin: UsageOrigi
 }
 
 /** Abbreviated for scanning, exact on hover. */
-function Tokens({ value, locale }: { value: number; locale: Locale }) {
-  return <span className="usage-cell-main mono" title={new Intl.NumberFormat(locale).format(value)}>{formatTokens(value, locale)}</span>;
+function Tokens({ value, locale }: { value: number | string; locale: Locale }) {
+  const exact = formatExactCount(value, locale);
+  return <span className="usage-cell-main mono" title={exact}>{typeof value === "number" ? formatTokens(value, locale) : exact}</span>;
 }
 
 function SourceName({ source }: { source: string }) {
@@ -82,15 +86,24 @@ function OriginCards({ report, direct, ocx, activeDays, locale, t }: {
     [t("usage.card.cacheWriteTokens"), number.format(totals.cacheWriteTokens)],
     [t("usage.col.outputTokens"), number.format(totals.outputTokens)],
   ];
-  const split = (own: number, other: number) => t("usageDirect.split", { total: number.format(own + other), ocx: number.format(own), direct: number.format(other) });
+  const requestSplit = (own: number, other: number) => t("usageDirect.split", {
+    total: formatExactCount(report.requests, locale),
+    ocx: number.format(own),
+    direct: number.format(other),
+  });
+  const tokenSplit = (own: number, other: number) => t("usageDirect.split", {
+    total: formatExactCount(report.totalTokens, locale),
+    ocx: number.format(own),
+    direct: number.format(other),
+  });
   return (
     <div className="flex flex-col gap-2.5">
       <div className="@container overflow-hidden rounded-[12px] bg-surface ring-1 ring-line" role="group" aria-label={t("usage.section.overview")}>
         <div className="grid grid-cols-1 *:-mt-px *:-ml-px *:border-t *:border-l *:border-line @md:grid-cols-2 @3xl:grid-cols-4">
-          <Stat label={t("usage.card.requests")} value={number.format(report.requests)}
-            foot={ocx ? split(ocx.summary.requests, totals.requests) : t("usageV2.activeDaysFoot", { days: number.format(activeDays) })} />
-          <Stat label={t("usage.card.totalTokens")} value={formatTokens(report.totalTokens, locale)}
-            foot={ocx ? split(ocx.summary.totalTokens, totals.totalTokens) : t("usage.heatmap.tooltipTokens", { tokens: number.format(totals.totalTokens) })} />
+          <Stat label={t("usage.card.requests")} value={formatExactCount(report.requests, locale)}
+            foot={ocx ? requestSplit(ocx.summary.requests, totals.requests) : t("usageV2.activeDaysFoot", { days: number.format(activeDays) })} />
+          <Stat label={t("usage.card.totalTokens")} value={typeof report.totalTokens === "number" ? formatTokens(report.totalTokens, locale) : formatExactCount(report.totalTokens, locale)}
+            foot={ocx ? tokenSplit(ocx.summary.totalTokens, totals.totalTokens) : t("usage.heatmap.tooltipTokens", { tokens: number.format(totals.totalTokens) })} />
           {ocx && <Stat label={t("usageDirect.ocxCost")} hint={`${t("usage.cost.total")}. ${t("usage.cost.disclaimer")}`}
             value={cost(ocx.summary.estimatedCostUsd)} foot={t("usage.col.apiListPrice")} />}
           <Stat label={t("usageDirect.refCost")} hint={t("usageDirect.refCostHint")} value={cost(totals.directRefCostUsd)} foot={t("usageDirect.refCostFoot")} />
@@ -123,10 +136,10 @@ function SourcesTable({ report, locale, t }: { report: UsageOriginReport; locale
           <tbody>{report.sources.map(row => (
             <tr key={row.source} data-source={row.source}>
               <td><SourceName source={row.source} /></td>
-              <td><ShareBar ratio={report.totalTokens > 0 ? row.totalTokens / report.totalTokens : 0} /></td>
+              <td><ShareBar ratio={Number(report.totalTokens) > 0 ? Number(row.totalTokens) / Number(report.totalTokens) : 0} /></td>
               <td className="num"><Tokens value={row.totalTokens} locale={locale} /></td>
               <td className="num"><Cost row={row} costBasis={null} locale={locale} t={t} /></td>
-              <td className="num">{row.requests}</td>
+              <td className="num">{formatExactCount(row.requests, locale)}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -145,7 +158,7 @@ function DirectTokenCells({ totals, locale }: { totals: ExternalDirectTotals; lo
   );
 }
 
-function OriginModelRow({ row, total, detailed, locale, t }: { row: UsageOriginModel; total: number; detailed: boolean; locale: Locale; t: TFn }) {
+function OriginModelRow({ row, total, detailed, locale, t }: { row: UsageOriginModel; total: number | string; detailed: boolean; locale: Locale; t: TFn }) {
   const provider = formatProviderDisplayName(row.provider, t);
   return (
     <tr>
@@ -153,7 +166,7 @@ function OriginModelRow({ row, total, detailed, locale, t }: { row: UsageOriginM
         <span className="usage-cell-main mono font-medium text-fg">{modelLabel(row.model)}</span>
         <span className="usage-cell-sub">{SOURCE_NAMES[row.source] ?? row.source} · {provider}</span>
       </td>
-      <td className="num"><Tokens value={row.totalTokens} locale={locale} /><ShareBar ratio={total > 0 ? row.totalTokens / total : 0} /></td>
+      <td className="num"><Tokens value={Number(row.totalTokens)} locale={locale} /><ShareBar ratio={Number(total) > 0 ? Number(row.totalTokens) / Number(total) : 0} /></td>
       <td className="num"><Cost row={row} costBasis={row.costBasis} locale={locale} t={t} /></td>
       <td className="num">{row.requests}</td>
       {detailed && row.direct && <DirectTokenCells totals={row.direct} locale={locale} />}
@@ -247,16 +260,21 @@ function UsageOriginView({ direct, ocx, range, customWindow, locale, t }: Origin
   const bars = useMemo(() => reportBars(report.days, range, customWindow), [report.days, range, customWindow]);
   const heatmap = useMemo(() => buildHeatmap(report.days, customWindow), [report.days, customWindow]);
   const activeDays = report.days.filter(day => day.requests > 0).length;
+  const chartSummary = {
+    requests: typeof report.requests === "number" ? report.requests : Number.MAX_SAFE_INTEGER,
+    totalTokens: typeof report.totalTokens === "number" ? report.totalTokens : Number.MAX_SAFE_INTEGER,
+  };
   const { days, nodes, models } = direct.reconciled;
+  const nodesOmitted = !ocx && !nodes && direct.nodes.length === 0;
   const sections = [
     { id: "overview", body: <>
       <OriginCards report={report} direct={direct} ocx={ocx} activeDays={activeDays} locale={locale} t={t} />
       <UsageHeatmapPanel key={`${range}:${customWindow}`} defaultView={customWindow || range === "all" ? "calendar" : "bars"}
-        heatmap={heatmap} bars={bars} summary={report} locale={locale} t={t} />
+        heatmap={heatmap} bars={bars} summary={chartSummary} locale={locale} t={t} />
     </> },
     { id: "sources", body: <SourcesTable report={report} locale={locale} t={t} /> },
     { id: "models", body: <OriginModelsTable report={report} detailed={!ocx} locale={locale} t={t} /> },
-    ...(ocx ? [] : [{ id: "nodes", body: <NodesTable direct={direct} locale={locale} t={t} /> }]),
+    ...(ocx || nodesOmitted ? [] : [{ id: "nodes", body: <NodesTable direct={direct} locale={locale} t={t} /> }]),
     { id: "guard", body: <GuardPanel direct={direct} locale={locale} t={t} /> },
   ];
   return (
@@ -266,6 +284,7 @@ function UsageOriginView({ direct, ocx, range, customWindow, locale, t }: Origin
           {t("usageDirect.utcNote", { since: formatCalendarDate(direct.window.since, locale), until: formatCalendarDate(direct.window.until, locale) })}
         </p>
         {!(days && nodes && models) && <Notice tone="warn">{t("usageDirect.mismatch")}</Notice>}
+        {nodesOmitted && <div data-direct-nodes="omitted"><Notice tone="warn">{t("usageDirect.nodesUnverified")}</Notice></div>}
         {sections.map(section => (
           <div key={section.id} id={sectionAnchorId("usage", section.id)} className="usw-body usw-section-block flex flex-col gap-4">
             {section.body}

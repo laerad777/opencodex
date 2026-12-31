@@ -64,7 +64,10 @@ export function externalUsageSummary(dates: readonly string[], window: { since: 
     by_source: [{ source: "ocx", ...POISON }, ...group("source")],
     by_node: [
       { node: "oracle-ocx", status: "active", last_seen_at: "2099-01-01T00:00:00Z", skipped_ocx_omp_records: 0, ...POISON },
-      ...group("node").map(row => ({ ...row, status: "active", last_seen_at: "2026-12-31T01:02:03.123456+00:00", skipped_ocx_omp_records: 23_058 })),
+      ...DIRECT.map(row => ({
+        node: row.node, source: row.source, status: "active", last_seen_at: "2026-12-31T01:02:03.123456+00:00",
+        skipped_ocx_omp_records: 23_058, ...over([row]),
+      })),
     ],
     by_provider: [{ provider: "openai", ...POISON }],
     by_model: [

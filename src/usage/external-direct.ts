@@ -55,6 +55,10 @@ type Row = Record<string, unknown>;
 const OCX_NODE = "oracle-ocx";
 const OCX_SOURCE_RE = /(?:^|[^a-z0-9])ocx(?:[^a-z0-9]|$)/;
 const DIRECT_SOURCE_RE = /^[a-z0-9][a-z0-9._-]*-direct$/;
+const COUNT_FIELDS = [
+  "requests", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "thinkingTokens", "totalTokens",
+] as const;
+const MONEY_EPS = 1e-6;
 
 export function isCivilDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -119,7 +123,7 @@ function rowTotals(row: Row): ExternalDirectTotals {
   const summed = input + cacheRead + cacheWrite + output;
   // The stated total only fills in for a missing component; it can otherwise hide a doubled thinking count.
   const totalTokens = parts.includes(null) ? Math.max(stated, summed) : summed;
-  if (!Number.isSafeInteger(totalTokens)) invalid("total_tokens");
+  if (!Number.isSafeInteger(totalTokens) || totalTokens < 0) invalid("total_tokens");
   return {
     requests: count(row, "requests") ?? 0,
     inputTokens: input,
@@ -133,17 +137,31 @@ function rowTotals(row: Row): ExternalDirectTotals {
 }
 
 function addTotals(into: ExternalDirectTotals, from: ExternalDirectTotals): void {
-  for (const field of ["requests", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "thinkingTokens", "totalTokens"] as const) {
+  for (const field of COUNT_FIELDS) {
     into[field] += from[field];
-    if (!Number.isSafeInteger(into[field])) invalid(field);
+    if (!Number.isSafeInteger(into[field]) || into[field] < 0) invalid(field);
   }
-  if (from.directRefCostUsd !== null) into.directRefCostUsd = (into.directRefCostUsd ?? 0) + from.directRefCostUsd;
+  if (from.directRefCostUsd === null) return;
+  const next = (into.directRefCostUsd ?? 0) + from.directRefCostUsd;
+  if (!Number.isFinite(next) || next < 0) invalid("direct_ref_cost_usd");
+  into.directRefCostUsd = next;
 }
 
 function sumTotals(items: Iterable<ExternalDirectTotals>): ExternalDirectTotals {
   const total = emptyTotals();
   for (const item of items) addTotals(total, item);
   return total;
+}
+
+function moneyEqual(a: number | null, b: number | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return Math.abs(a - b) <= MONEY_EPS * Math.max(1, Math.abs(a), Math.abs(b));
+}
+
+function totalsEqual(left: ExternalDirectTotals, right: ExternalDirectTotals): boolean {
+  return COUNT_FIELDS.every(field => left[field] === right[field])
+    && moneyEqual(left.directRefCostUsd, right.directRefCostUsd);
 }
 
 function isOcxNode(value: unknown): boolean {
@@ -153,12 +171,18 @@ function isOcxNode(value: unknown): boolean {
 /** Admits direct sources and remembers the ones it could not classify. */
 class SourceFilter {
   readonly ignored = new Set<string>();
+  /** True when any OCX or unrecognized/non-`*-direct` source row was seen. */
+  sawNonDirect = false;
 
   direct(value: unknown): string | null {
     const source = name(value, "source").toLowerCase();
-    if (OCX_SOURCE_RE.test(source)) return null;
+    if (OCX_SOURCE_RE.test(source)) {
+      this.sawNonDirect = true;
+      return null;
+    }
     if (DIRECT_SOURCE_RE.test(source)) return source;
     this.ignored.add(source);
+    this.sawNonDirect = true;
     return null;
   }
 
@@ -215,11 +239,9 @@ function readModels(models: Row[], filter: SourceFilter): ExternalDirectModel[] 
   return [...merged.values()].sort((a, b) => b.totalTokens - a.totalTokens);
 }
 
-/** Null drops the node: it is OCX itself, or its rows cannot be separated from OCX. */
-function nodeTotals(row: Row, filter: SourceFilter): ExternalDirectTotals | null {
+function attributedNodeTotals(row: Row, filter: SourceFilter): ExternalDirectTotals | null {
   if (isOcxNode(row.node)) return null;
   if (row.source !== undefined && row.source !== null) return filter.direct(row.source) ? rowTotals(row) : null;
-  if (row.sources === undefined || row.sources === null) return rowTotals(row);
   if (!Array.isArray(row.sources)) {
     const sources = sourceMap(row.sources, filter);
     return sources.length > 0 ? sumTotals(sources) : null;
@@ -227,14 +249,44 @@ function nodeTotals(row: Row, filter: SourceFilter): ExternalDirectTotals | null
   return row.sources.length > 0 && row.sources.every(source => filter.direct(source) !== null) ? rowTotals(row) : null;
 }
 
-function readNodes(nodes: Row[], filter: SourceFilter): ExternalDirectNode[] {
+function nodeHasOcxCost(row: Row): boolean {
+  const value = row.ocx_cost_usd;
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Keep attributed direct nodes; for unattributed `by_node` rows, only keep them when the payload
+ * contains zero non-direct traffic and the machine totals reconcile to the verified source totals.
+ */
+function readNodes(
+  nodes: Row[],
+  filter: SourceFilter,
+  totals: ExternalDirectTotals,
+  allowUnattributed: boolean,
+): { nodes: ExternalDirectNode[]; reconciled: boolean } {
   const kept: ExternalDirectNode[] = [];
+  let sawUnattributed = false;
   for (const row of nodes) {
     const node = name(row.node, "node");
-    const totals = nodeTotals(row, filter);
-    if (totals) kept.push({ node, status: optionalText(row.status), lastSeenAt: instant(row.last_seen_at), ...totals });
+    if (isOcxNode(row.node)) continue;
+    const attributed = row.source !== undefined && row.source !== null
+      || (row.sources !== undefined && row.sources !== null);
+    if (attributed) {
+      const totalsForNode = attributedNodeTotals(row, filter);
+      if (totalsForNode) kept.push({
+        node, status: optionalText(row.status), lastSeenAt: instant(row.last_seen_at), ...totalsForNode,
+      });
+      continue;
+    }
+    sawUnattributed = true;
+    if (!allowUnattributed || nodeHasOcxCost(row)) {
+      return { nodes: [], reconciled: false };
+    }
+    kept.push({ node, status: optionalText(row.status), lastSeenAt: instant(row.last_seen_at), ...rowTotals(row) });
   }
-  return kept.sort((a, b) => b.totalTokens - a.totalTokens);
+  const ordered = kept.sort((a, b) => b.totalTokens - a.totalTokens);
+  if (sawUnattributed && !totalsEqual(sumTotals(ordered), totals)) return { nodes: [], reconciled: false };
+  return { nodes: ordered, reconciled: totalsEqual(sumTotals(ordered), totals) };
 }
 
 function reportedWindow(meta: Row, requested: ExternalDirectWindow): ExternalDirectWindow {
@@ -263,18 +315,19 @@ export function normalizeExternalDirectUsage(payload: unknown, requested: Extern
 
   const days = readDays(series ?? [], window, filter);
   const models = readModels(byModel ?? [], filter);
-  const nodes = readNodes(rows(body.by_node, "by_node") ?? [], filter);
   const sourceRows = bySource?.flatMap(row => {
     const source = filter.directRow(row);
     return source ? [{ source, ...rowTotals(row) }] : [];
   });
   const sources = mergeBySource(sourceRows ?? (byModel ? models : days.flatMap(day => day.sources)));
   const totals = sumTotals(sources);
-  const addsUp = (items: readonly ExternalDirectTotals[]) => {
-    const sum = sumTotals(items);
-    return sum.totalTokens === totals.totalTokens && sum.requests === totals.requests;
-  };
-
+  const allowUnattributed = !filter.sawNonDirect;
+  const { nodes, reconciled: nodesReconciled } = readNodes(
+    rows(body.by_node, "by_node") ?? [],
+    filter,
+    totals,
+    allowUnattributed,
+  );
   const dedup = record(meta.dedup_summary ?? {}, "dedup_summary");
   return {
     status: "ok",
@@ -285,7 +338,11 @@ export function normalizeExternalDirectUsage(payload: unknown, requested: Extern
     sources,
     nodes,
     models,
-    reconciled: { days: addsUp(days), nodes: addsUp(nodes), models: addsUp(models) },
+    reconciled: {
+      days: totalsEqual(sumTotals(days), totals),
+      nodes: nodesReconciled,
+      models: totalsEqual(sumTotals(models), totals),
+    },
     ignoredSources: [...filter.ignored].sort(),
     dedupSummary: {
       skippedOcxOmpRecords: count(dedup, "total_skipped_ocx_omp_records"),

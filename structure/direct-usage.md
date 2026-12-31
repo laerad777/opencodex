@@ -6,9 +6,12 @@ Usage recorded outside the proxy, and how the Usage page adds it to the proxy's 
 
 `OPENCODEX_EXTERNAL_USAGE_URL` names one operator-run aggregator. It is unset by default, and the
 route then answers `{ status: "disabled" }` without any network request.
-`src/usage/external-direct-client.ts` accepts `https:` addresses and plain HTTP on `127.0.0.1`,
-`localhost` or `[::1]` only. It refuses credentials, queries and fragments, follows no redirect, sends
-no proxy credential, stops after two seconds and reads at most 8 MiB.
+`src/usage/external-direct-client.ts` accepts plain HTTP on `127.0.0.1`, `localhost` or `[::1]` only,
+and `https:` loopback or public destinations validated through `assessUrlDestination` +
+`resolvePublicAddresses` with a DNS-pinned connect (`pinnedHttpGet`). Private, link-local, CGNAT,
+metadata, unspecified and multicast targets are rejected before any outbound request. It refuses
+credentials, queries and fragments, follows no redirect, sends no auth/cookie headers, stops after
+two seconds and reads at most 8 MiB. Requests pass `exclude_source=ocx`.
 
 `GET /api/usage/external-direct` (`src/server/management/external-usage-routes.ts`) passes the same
 management gate as `GET /api/usage` and loads its reader on demand. It is absent from the Remote Link and hub relay
@@ -24,8 +27,10 @@ indexes or the summary cache.
   is rejected.
 - A row counts only when its source name ends in `-direct` and has no `ocx` segment, and its node is not
   `oracle-ocx`. Other source names are listed in `ignoredSources`.
-- Totals come from `by_source`, then `by_model`, then `series`. `reconciled` states whether the day,
-  node and model breakdowns add up to them, and the page warns when one does not.
+- Totals come from `by_source`, then `by_model`, then `series`. `reconciled` compares every displayed
+  count field and `direct_ref_cost_usd` between those breakdowns and the source totals, and the page
+  warns when one does not. Unattributed `by_node` rows are shown only when the payload has zero
+  non-direct sources and the machine totals reconcile; otherwise `nodes` is empty and the page says so.
 - A row's total is input, cache read, cache write and output. Thinking tokens are a subset of output. A
   stated total is used only when one of the four is missing.
 - A negative, fractional, non-finite or unsafe count rejects the whole payload.

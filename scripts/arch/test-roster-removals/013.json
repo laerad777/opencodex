@@ -1,0 +1,9 @@
+{
+  "removals": [
+    {
+      "name": "external direct usage > contacts only loopback HTTP or credential-free HTTPS addresses",
+      "replacedBy": "external direct usage > contacts only loopback HTTP or validated HTTPS destinations",
+      "reason": "HTTPS destinations now require destination-policy + DNS-pinned transport validation, not only credential-free HTTPS."
+    }
+  ]
+}

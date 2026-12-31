@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isUsageReport } from "../../gui/src/components/v2-usage/usage-validation";
 import { saveConfig } from "../../src/config";
+import * as destinationPolicy from "../../src/lib/destination-policy";
+import * as pinnedHttp from "../../src/lib/pinned-http";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { normalizeExternalDirectUsage, type ExternalDirectReport } from "../../src/usage/external-direct";
 import { readExternalDirectUsage } from "../../src/usage/external-direct-client";
-import { expectedDirect, externalUsageSummary } from "../helpers/external-usage-fixture";
+import { expectedDirect, externalUsageSummary, OCX_POISON_TOKENS } from "../helpers/external-usage-fixture";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { managementFetch } from "../helpers/management-auth";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -35,27 +37,52 @@ function patched(change: (body: any) => void): unknown {
 }
 
 describe("external direct usage", () => {
-  test("contacts only loopback HTTP or credential-free HTTPS addresses", async () => {
+  test("contacts only loopback HTTP or validated HTTPS destinations", async () => {
     const contacted: string[] = [];
+    const pinned: string[] = [];
     const network = spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) => {
       contacted.push(String(input).split("?")[0]!);
       throw new Error("offline");
     }) as unknown as typeof fetch);
+    const resolve = spyOn(destinationPolicy, "resolvePublicAddresses").mockResolvedValue({
+      hostname: "usage.example.ts.net",
+      addresses: [{ address: "93.184.216.34", family: 4 }],
+      privateNetwork: false,
+    });
+    const pin = spyOn(pinnedHttp, "pinnedHttpGet").mockImplementation((async (url: string) => {
+      pinned.push(url.split("?")[0]!);
+      throw new Error("offline");
+    }) as typeof pinnedHttp.pinnedHttpGet);
     try {
-      for (const baseUrl of ["http://127.0.0.1:10180", "http://localhost", "http://[::1]:10180/", "https://usage.example.ts.net:8444/base/"]) {
+      for (const baseUrl of ["http://127.0.0.1:10180", "http://localhost", "http://[::1]:10180/", "https://127.0.0.1:8444/"]) {
         expect(await readExternalDirectUsage(window, { baseUrl })).toEqual({ status: "unavailable", reason: "unreachable" });
       }
-      const allowed = ["http://127.0.0.1:10180/api/v1/summary", "http://localhost/api/v1/summary",
-        "http://[::1]:10180/api/v1/summary", "https://usage.example.ts.net:8444/base/api/v1/summary"];
-      expect(contacted).toEqual(allowed);
+      expect(await readExternalDirectUsage(window, { baseUrl: "https://usage.example.ts.net:8444/base/" }))
+        .toEqual({ status: "unavailable", reason: "unreachable" });
+      expect(contacted).toEqual([
+        "http://127.0.0.1:10180/api/v1/summary", "http://localhost/api/v1/summary",
+        "http://[::1]:10180/api/v1/summary", "https://127.0.0.1:8444/api/v1/summary",
+      ]);
+      expect(pinned).toEqual(["https://usage.example.ts.net:8444/base/api/v1/summary"]);
+      expect(resolve).toHaveBeenCalled();
       for (const baseUrl of [
         "http://example.com", "http://10.0.0.5:10180", "http://169.254.169.254", "http://0.0.0.0:10180", "http://127.0.0.1.evil.test",
         "http://localhost.evil.test", "http://[::ffff:10.0.0.5]", "https://user:pass@example.com", "http://127.0.0.1@evil.test",
-        "https://example.com/#x", "https://example.com/?x=1", "file:///etc/passwd", "ftp://127.0.0.1", "127.0.0.1:10180", "http:\\\\127.0.0.1", "nonsense",
+        "https://example.com/#x", "https://example.com/?x=1", "https://10.0.0.5/", "https://169.254.169.254/",
+        "https://100.64.1.1/", "https://192.168.0.8/", "https://0.0.0.0/", "https://[fe80::1]/", "https://[fc00::1]/",
+        "https://[::]", "file:///etc/passwd", "ftp://127.0.0.1", "127.0.0.1:10180", "http:\\\\127.0.0.1", "nonsense",
       ]) expect([baseUrl, await readExternalDirectUsage(window, { baseUrl })]).toEqual([baseUrl, { status: "unavailable", reason: "invalid_config" }]);
-      expect(contacted).toEqual(allowed);
+      expect(contacted).toHaveLength(4);
+      expect(pinned).toHaveLength(1);
+
+      resolve.mockRejectedValue(new Error("external usage URL hostname evil.example resolves to a private-network address (10.0.0.5)"));
+      expect(await readExternalDirectUsage(window, { baseUrl: "https://evil.example/" }))
+        .toEqual({ status: "unavailable", reason: "invalid_config" });
+      expect(pinned).toHaveLength(1);
     } finally {
       network.mockRestore();
+      resolve.mockRestore();
+      pin.mockRestore();
     }
   });
 
@@ -87,6 +114,58 @@ describe("external direct usage", () => {
     expect(report.nodes.find(row => row.node === "relay")).toBeUndefined();
     expect(report.nodes.find(row => row.node === "mixed")?.totalTokens).toBe(0);
     expect(report.reconciled).toEqual({ days: false, nodes: false, models: false });
+  });
+
+  test("renamed-host unattributed OCX poison is omitted from Direct machines", () => {
+    const poison = {
+      requests: 1, input_tokens: OCX_POISON_TOKENS, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+      thinking_tokens: 0, total_tokens: OCX_POISON_TOKENS, ocx_cost_usd: 12.5, direct_ref_cost_usd: 0,
+    };
+    const withSource = normalizeExternalDirectUsage(patched(body => {
+      body.by_node.push({ node: "renamed-host", source: "ocx", status: "active", last_seen_at: "2026-12-31T01:02:03Z", ...poison });
+    }), window);
+    expect(withSource.nodes.find(row => row.node === "renamed-host")).toBeUndefined();
+    expect(withSource.totals.totalTokens).toBe(expectedDirect(dates.length).totalTokens);
+
+    const unattributed = normalizeExternalDirectUsage(patched(body => {
+      body.by_node = [
+        { node: "renamed-host", status: "active", last_seen_at: "2026-12-31T01:02:03Z", ...poison },
+        { node: "home1", status: "active", last_seen_at: "2026-12-31T01:02:03Z", requests: 1, input_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0, thinking_tokens: 0, total_tokens: 1, ocx_cost_usd: 0, direct_ref_cost_usd: 0 },
+      ];
+    }), window);
+    expect(unattributed.nodes).toEqual([]);
+    expect(unattributed.reconciled.nodes).toBe(false);
+    expect(unattributed.totals.totalTokens).toBe(expectedDirect(dates.length).totalTokens);
+  });
+
+  test("component and cost mismatches flip reconciliation flags", () => {
+    const costOnly = normalizeExternalDirectUsage(patched(body => {
+      body.by_node.find((entry: { node: string }) => entry.node === "macmini").direct_ref_cost_usd = 21;
+      body.by_model.find((entry: { source: string }) => entry.source === "agy-direct").direct_ref_cost_usd = 22;
+      body.series[0].sources["agy-direct"].direct_ref_cost_usd = 23;
+    }), window);
+    expect(costOnly.reconciled).toEqual({ days: false, nodes: false, models: false });
+
+    const shifted = normalizeExternalDirectUsage(patched(body => {
+      const row = body.by_node.find((entry: { node: string }) => entry.node === "macmini");
+      row.input_tokens -= 1;
+      row.output_tokens += 1;
+      row.total_tokens = row.input_tokens + row.cache_read_tokens + row.cache_write_tokens + row.output_tokens;
+    }), window);
+    expect(shifted.reconciled.nodes).toBe(false);
+    expect(shifted.reconciled.days).toBe(true);
+    expect(shifted.reconciled.models).toBe(true);
+  });
+
+  test("money and count overflows reject the payload", () => {
+    expect(() => normalizeExternalDirectUsage(patched(body => {
+      body.by_source[1].direct_ref_cost_usd = Number.MAX_VALUE;
+      body.by_source[2].direct_ref_cost_usd = Number.MAX_VALUE;
+    }), window)).toThrow(/^invalid external usage/);
+    expect(() => normalizeExternalDirectUsage(patched(body => {
+      body.by_source[1].input_tokens = Number.MAX_SAFE_INTEGER;
+      body.by_source[2].input_tokens = 1;
+    }), window)).toThrow(/^invalid external usage/);
   });
 
   test("a missing source table falls back to model rows, and bare totals are never trusted", () => {
@@ -208,7 +287,7 @@ describe("GET /api/usage/external-direct", () => {
       expect(response.headers.get("cache-control")).toBe("no-store");
       const report = await response.json() as ExternalDirectReport;
       expect(report.totals).toMatchObject(expectedDirect(dates.length));
-      expect(seen).toEqual(["GET /api/v1/summary?since=2026-12-29&until=2026-12-31&granularity=day"]);
+      expect(seen).toEqual(["GET /api/v1/summary?since=2026-12-29&until=2026-12-31&granularity=day&exclude_source=ocx"]);
 
       expect(await native()).toEqual(before);
       expect(before.summary.totalTokens).toBe(15);

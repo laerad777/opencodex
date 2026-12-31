@@ -40389,10 +40389,14 @@
 1	OCX rows contribute nothing however large they are, and every breakdown adds up
 1	a missing source table falls back to model rows, and bare totals are never trusted
 1	a stated total that counts thinking twice is recomputed from its parts
+1	component and cost mismatches flip reconciliation flags
 1	contacts only loopback HTTP or credential-free HTTPS addresses
+1	contacts only loopback HTTP or validated HTTPS destinations
 1	disguised OCX rows stay out, new direct sources come in, and unknown ones are named
 1	every upstream failure degrades to a reason without following redirects
 1	malformed numbers, shapes and windows are rejected
+1	money and count overflows reject the payload
+1	renamed-host unattributed OCX poison is omitted from Direct machines
 # external image wire matrix
 18	`${ingress.name} ${placement} images -> ${target}`
 2	`${ingress.name} orphan image-only output survives canonical forward repair`

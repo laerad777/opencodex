@@ -2,10 +2,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { normalizeExternalDirectUsage } from "../../src/usage/external-direct";
+import type { UsageResponse } from "../src/components/v2-usage/usage-model";
 import { expectedDirect, externalUsageSummary } from "../../tests/helpers/external-usage-fixture";
 import { resetApiAuthFetchForTests } from "../src/api";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
-import { directUsageWindow } from "../src/components/v2-usage/usage-direct";
+import { directUsageWindow, formatExactCount, usageOriginReport } from "../src/components/v2-usage/usage-direct";
 import { LanguageProvider } from "../src/i18n/provider";
 import Usage from "../src/pages/Usage";
 import { installDom, type DomHarness } from "./helpers/dom-harness";
@@ -84,7 +85,26 @@ test("direct windows use the report's own day labels", () => {
   expect(directUsageWindow("all", null, now)).toEqual({ since: "2020-01-01", until: "2026-03-01" });
   const custom = (since: Date, until: Date) => directUsageWindow("30d", { since: since.getTime(), until: until.getTime() }, now);
   expect(custom(new Date(2026, 1, 3, 23, 59), new Date(2026, 1, 4, 0, 0, 59))).toEqual({ since: "2026-02-03", until: "2026-02-04" });
-  expect(custom(new Date(1975, 0, 1), new Date(1975, 0, 2))).toEqual({ since: "2020-01-01", until: "2020-01-01" });
+  expect(custom(new Date(2019, 11, 29), new Date(2019, 11, 30))).toEqual({ since: "2019-12-29", until: "2019-12-30", empty: true });
+  expect(custom(new Date(2019, 11, 29), new Date(2020, 0, 3))).toEqual({ since: "2020-01-01", until: "2020-01-03" });
+});
+
+test("All combines OCX and Direct counters with exact BigInt arithmetic", () => {
+  const window = { since: "2026-12-29", until: "2026-12-31" };
+  const direct = normalizeExternalDirectUsage(externalUsageSummary(["2026-12-30"], window), window);
+  const huge = 9_007_199_254_740_990;
+  const ocx = {
+    summary: {
+      requests: 15, totalTokens: huge, estimatedCostUsd: 1,
+      inputTokens: huge, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0,
+    },
+    days: [{ date: "2026-12-30", requests: 15, totalTokens: huge, models: [] }],
+    models: [],
+  } as UsageResponse;
+  const report = usageOriginReport(direct, ocx);
+  expect(report.totalTokens).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toString());
+  expect(formatExactCount(report.totalTokens, "en")).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toLocaleString("en"));
+  expect(report.requests).toBe(15 + direct.totals.requests);
 });
 
 test("a stock install shows the native report with no origin control", async () => {

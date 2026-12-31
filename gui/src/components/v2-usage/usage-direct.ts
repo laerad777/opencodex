@@ -8,20 +8,36 @@ export type UsageOrigin = "all" | "ocx" | "direct";
 export const OCX_SOURCE = "ocx";
 const EARLIEST_DIRECT_DAY = "2020-01-01";
 
+export interface EmptyDirectWindow extends ExternalDirectWindow {
+  /** Custom ranges that end before the aggregator's earliest day fetch nothing. */
+  empty: true;
+}
+
 /**
  * The aggregator buckets by UTC day while the proxy reports local days. Both reports use the same
  * date labels, so a day lines up by name and the totals match the bars under them.
  */
-export function directUsageWindow(range: Range, custom: UsageTimeWindow | null, now = new Date()): ExternalDirectWindow {
+export function directUsageWindow(
+  range: Range,
+  custom: UsageTimeWindow | null,
+  now = new Date(),
+): ExternalDirectWindow | EmptyDirectWindow {
   if (custom) {
     const since = isoDate(new Date(custom.since));
     const until = isoDate(new Date(custom.until));
-    const clamped = since < EARLIEST_DIRECT_DAY ? EARLIEST_DIRECT_DAY : since;
-    return { since: clamped, until: until < clamped ? clamped : until };
+    if (until < EARLIEST_DIRECT_DAY) return { since, until, empty: true };
+    return {
+      since: since < EARLIEST_DIRECT_DAY ? EARLIEST_DIRECT_DAY : since,
+      until,
+    };
   }
   const start = new Date(now);
   start.setDate(start.getDate() - (range === "7d" ? 6 : 29));
   return { since: range === "all" ? EARLIEST_DIRECT_DAY : isoDate(start), until: isoDate(now) };
+}
+
+export function isEmptyDirectWindow(window: ExternalDirectWindow | EmptyDirectWindow): window is EmptyDirectWindow {
+  return "empty" in window && window.empty === true;
 }
 
 function directDays(direct: ExternalDirectReport): UsageDay[] {
@@ -36,9 +52,11 @@ function directDays(direct: ExternalDirectReport): UsageDay[] {
 
 export interface UsageSourceRow {
   source: string;
-  requests: number;
-  totalTokens: number;
+  requests: number | string;
+  totalTokens: number | string;
   costUsd: number | null;
+  /** True when a combined USD sum overflowed IEEE floats. */
+  costOverflow?: boolean;
 }
 
 export interface UsageOriginModel extends UsageSourceRow {
@@ -50,11 +68,39 @@ export interface UsageOriginModel extends UsageSourceRow {
 }
 
 export interface UsageOriginReport {
-  requests: number;
-  totalTokens: number;
+  requests: number | string;
+  totalTokens: number | string;
   days: UsageDay[];
   sources: UsageSourceRow[];
   models: UsageOriginModel[];
+}
+
+function addExact(a: number, b: number): number | string {
+  const sum = BigInt(a) + BigInt(b);
+  return sum <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(sum) : sum.toString();
+}
+
+function withExactDayTotals(day: UsageDay, addRequests: number, addTokens: number): UsageDay {
+  const requests = addExact(day.requests, addRequests);
+  const totalTokens = addExact(day.totalTokens, addTokens);
+  if (typeof requests === "string" || typeof totalTokens === "string") {
+    // Day charts still need numeric fields; overflowed combined days keep the larger exact side
+    // and leave the exact All totals on the cards.
+    return {
+      ...day,
+      requests: typeof requests === "number" ? requests : day.requests,
+      totalTokens: typeof totalTokens === "number" ? totalTokens : day.totalTokens,
+      ...(day.measuredRequests === undefined ? {} : {
+        measuredRequests: typeof requests === "number" ? requests : day.measuredRequests,
+      }),
+    };
+  }
+  return {
+    ...day,
+    requests,
+    totalTokens,
+    ...(day.measuredRequests === undefined ? {} : { measuredRequests: requests }),
+  };
 }
 
 /** Direct usage alone, or added to the proxy's own report when `ocx` is given. */
@@ -63,10 +109,7 @@ export function usageOriginReport(direct: ExternalDirectReport, ocx: UsageRespon
   for (const day of directDays(direct)) {
     const own = days.get(day.date);
     days.set(day.date, own ? {
-      ...own,
-      requests: own.requests + day.requests,
-      totalTokens: own.totalTokens + day.totalTokens,
-      ...(own.measuredRequests === undefined ? {} : { measuredRequests: own.measuredRequests + day.requests }),
+      ...withExactDayTotals(own, day.requests, day.totalTokens),
       models: [...own.models, ...day.models].sort((a, b) => b.totalTokens - a.totalTokens),
     } : day);
   }
@@ -90,12 +133,17 @@ export function usageOriginReport(direct: ExternalDirectReport, ocx: UsageRespon
     }
   }
   return {
-    requests: direct.totals.requests + (ocx?.summary.requests ?? 0),
-    totalTokens: direct.totals.totalTokens + (ocx?.summary.totalTokens ?? 0),
+    requests: addExact(direct.totals.requests, ocx?.summary.requests ?? 0),
+    totalTokens: addExact(direct.totals.totalTokens, ocx?.summary.totalTokens ?? 0),
     days: [...days.values()].sort((a, b) => a.date.localeCompare(b.date)),
-    sources: sources.sort((a, b) => b.totalTokens - a.totalTokens),
-    models: models.sort((a, b) => b.totalTokens - a.totalTokens),
+    sources: sources.sort((a, b) => Number(b.totalTokens) - Number(a.totalTokens)),
+    models: models.sort((a, b) => Number(b.totalTokens) - Number(a.totalTokens)),
   };
+}
+
+/** Exact integer display for All-scope cards that may exceed Number.MAX_SAFE_INTEGER. */
+export function formatExactCount(value: number | string, locale: string): string {
+  return new Intl.NumberFormat(locale).format(typeof value === "number" ? value : BigInt(value));
 }
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
