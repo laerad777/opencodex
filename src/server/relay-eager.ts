@@ -191,23 +191,25 @@ export function relaySseEagerBounded(
       }
     }
     if (rewriteBudget) {
-      const nextBytes = frameBufferBytes + rewriteEncoder!.encode(fragment).byteLength;
-      let reservation: ReturnType<typeof rewriteBudget.reserveTransient>;
-      try {
-        reservation = rewriteBudget.reserveTransient(nextBytes, { kind: "live_transient" });
-      } catch (error) {
-        rewriteFault = true;
-        throw error;
-      }
-      try {
-        frameBuffer += fragment;
-        reservation.commitRetained();
-        rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
-        frameBufferBytes = nextBytes;
-      } catch (error) {
-        reservation.release();
-        rewriteFault = true;
-        throw error;
+      if (fragment.length > 0) {
+        const nextBytes = frameBufferBytes + rewriteEncoder!.encode(fragment).byteLength;
+        let reservation: ReturnType<typeof rewriteBudget.reserveTransient>;
+        try {
+          reservation = rewriteBudget.reserveTransient(nextBytes, { kind: "live_transient" });
+        } catch (error) {
+          rewriteFault = true;
+          throw error;
+        }
+        try {
+          frameBuffer += fragment;
+          reservation.commitRetained();
+          rewriteBudget.releaseRetained(frameBufferBytes, { kind: "live_transient" });
+          frameBufferBytes = nextBytes;
+        } catch (error) {
+          reservation.release();
+          rewriteFault = true;
+          throw error;
+        }
       }
     } else {
       frameBuffer += fragment;
@@ -238,7 +240,10 @@ export function relaySseEagerBounded(
       pendingLineFeed = next.delimiter.endsWith("\r") && frameBuffer.length === 0;
       pendingLineFeedVisible = outBlocks.length > 0;
       let rewritten = "";
-      for (const outBlock of outBlocks) rewritten += outBlock + next.delimiter;
+      for (let index = 0; index < outBlocks.length; index++) {
+        const settled = index < outBlocks.length - 1 && next.delimiter.endsWith("\r") ? next.delimiter + "\n" : next.delimiter;
+        rewritten += outBlocks[index]! + settled;
+      }
       if (rewritten.length > 0) out.push(terminalBoundary.feed(rewriteEncoder!.encode(rewritten)));
     }
     if (rewriteBudget) {
@@ -257,7 +262,7 @@ export function relaySseEagerBounded(
   const flushRewriteTail = (): Uint8Array => {
     if (!activeRewrite) return new Uint8Array(0);
     let tail = frameBuffer + rewriteDecoder!.decode();
-    if (terminalBoundary.terminalSeen()) {
+    if (terminalBoundary.terminalSeen() || tail.length === 0) {
       tail = "";
     } else {
       const rewritten = activeRewrite(tail);

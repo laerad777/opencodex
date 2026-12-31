@@ -75,6 +75,14 @@ export function usageAttributions(entry: PersistedUsageEntry): UsageAttribution[
   }).concat(missingAttributions(entry));
 }
 
+function safeNonNegativeToken(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function isNonNegativeFiniteToken(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function projectedComboUsage(
   attempts: readonly NonNullable<PersistedUsageEntry["attempts"]>[number][],
 ): { usage?: PersistedUsageEntry["usage"]; totalTokens?: number } {
@@ -96,17 +104,17 @@ function projectedComboUsage(
   for (const attempt of attempts) {
     if (attempt.usage) {
       hasUsage = true;
-      inputTokens += attempt.usage.inputTokens;
-      outputTokens += attempt.usage.outputTokens;
+      inputTokens += safeNonNegativeToken(attempt.usage.inputTokens);
+      outputTokens += safeNonNegativeToken(attempt.usage.outputTokens);
       const cache = cacheTokensFromUsage(attempt.usage);
       if (cache.hasCacheTelemetry) hasCacheTelemetry = true;
-      if (typeof cache.read === "number") { cachedInputTokens += cache.read; cacheReadInputTokens += cache.read; }
-      if (typeof cache.creation === "number") cacheCreationInputTokens += cache.creation;
-      if (typeof attempt.usage.cacheCreation1hInputTokens === "number") {
+      if (isNonNegativeFiniteToken(cache.read)) { cachedInputTokens += cache.read; cacheReadInputTokens += cache.read; }
+      if (isNonNegativeFiniteToken(cache.creation)) cacheCreationInputTokens += cache.creation;
+      if (isNonNegativeFiniteToken(attempt.usage.cacheCreation1hInputTokens)) {
         hasCacheWrite1h = true;
         cacheCreation1hInputTokens += attempt.usage.cacheCreation1hInputTokens;
       }
-      if (typeof attempt.usage.reasoningOutputTokens === "number") {
+      if (isNonNegativeFiniteToken(attempt.usage.reasoningOutputTokens)) {
         hasReasoningTelemetry = true;
         reasoningOutputTokens += attempt.usage.reasoningOutputTokens;
       }

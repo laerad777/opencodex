@@ -326,6 +326,7 @@ export function relaySseWithBlockRewrite(
       pendingLineFeedVisible = outBlocks.length > 0;
       if (cancelled) return emitted;
       for (let index = 0; index < outBlocks.length; index++) {
+        if (cancelled) return emitted;
         // Synthetic earlier blocks need a settled delimiter; only the final one can
         // inherit an upstream LF in a later chunk. Completing CR as CRLF is equivalent.
         const settled = index < outBlocks.length - 1 && delimiter.endsWith("\r") ? delimiter + "\n" : delimiter;
@@ -341,6 +342,7 @@ export function relaySseWithBlockRewrite(
       // blocks must still be framed as separate events (#893 review).
       const tailDelimiter = tail.includes("\r\n") ? "\r\n\r\n" : "\n\n";
       for (let i = 0; i < tailBlocks.length; i++) {
+        if (cancelled) return emitted;
         emitted += enqueueText(controller, tailBlocks[i]! + (i < tailBlocks.length - 1 ? tailDelimiter : ""), tail);
       }
       buffer.clear();
@@ -396,7 +398,9 @@ export function relaySseWithBlockRewrite(
         // Cancelling one tee branch waits for its sibling. Surface the failure
         // now so downstream can abort upstream and release the inspection branch.
         void reader.cancel(error).catch(() => {});
-        controller.error(error);
+        if (!cancelled) {
+          try { controller.error(error); } catch { /* already torn down */ }
+        }
       }
     },
     cancel(reason) {

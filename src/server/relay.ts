@@ -147,20 +147,20 @@ export function relayWithAbort(
 ): ReadableStream<Uint8Array> | null {
   if (!body) return null;
   const reader = body.getReader();
+  let cancelled = false;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
+        if (cancelled) return;
+        if (done) { controller.close(); return; }
         controller.enqueue(value);
       } catch (err) {
-        try { controller.error(err); } catch { /* already torn down */ }
+        if (!cancelled) try { controller.error(err); } catch { /* already torn down */ }
       }
     },
     cancel(reason) {
+      cancelled = true;
       // A tee caller may transfer abort ownership to its bounded inspection pump.
       if (onClientGone) onClientGone(reason);
       else upstream.abort(reason);
@@ -377,58 +377,69 @@ export function createSseTerminalOutputBoundary(
   let inputBytes = 0;
   let outputBytes = 0;
   let framesSeen = 0;
+  let lastFrameDisposition: "emitted" | "dropped" | "pendingDone" = "dropped";
+
+  const observeBareEvidence = (parsed: unknown) => {
+    const evidence = reduceBareUpstreamEvidence(bareEvidence, parsed, options?.maskCredential);
+    const replay = evidence !== bareEvidence ? evidence?.verdict.replayProjection : undefined;
+    if (evidence !== undefined && evidence !== bareEvidence) {
+      bareEvidence = evidence;
+      upstreamError = evidence.verdict.message;
+      upstreamRefusalCode = evidence.verdict.refusalCode;
+      upstreamErrorType = evidence.verdict.errorType;
+      upstreamErrorCode = evidence.verdict.errorCode;
+    }
+    return replay;
+  };
+
+  const applyContinuation = (delimiter: Uint8Array, appendOutput: (...parts: Uint8Array[]) => void): void => {
+    const disposition = lastFrameDisposition;
+    lastFrameDisposition = "dropped";
+    if (disposition === "emitted") appendOutput(EMPTY_BYTES, delimiter);
+    else if (disposition === "pendingDone" && pendingDone) {
+      pendingDone = { block: pendingDone.block, delimiter: joinSseFrameBytes([pendingDone.delimiter, delimiter]) };
+    }
+  };
 
   const processFrames = (
     frames: ReturnType<BoundedSseFrameBuffer["feed"]>,
   ): Uint8Array => {
     if (disposed || terminal || frames.length === 0) return EMPTY_BYTES;
     const completedFrames = frames.reduce((count, frame) => count + (frame.continuation ? 0 : 1), 0);
-    if (maxFrames !== undefined && completedFrames > maxFrames - framesSeen) {
-      throw new SseFrameCountLimitError(maxFrames);
-    }
+    if (maxFrames !== undefined && completedFrames > maxFrames - framesSeen) throw new SseFrameCountLimitError(maxFrames);
     framesSeen += completedFrames;
     const output: Uint8Array[] = [];
     const appendOutput = (...parts: Uint8Array[]): void => {
       for (const part of parts) {
-        if (maxOutputBytes !== undefined && part.byteLength > maxOutputBytes - outputBytes) {
-          throw new SseAggregateLimitError(maxOutputBytes);
-        }
+        if (maxOutputBytes !== undefined && part.byteLength > maxOutputBytes - outputBytes) throw new SseAggregateLimitError(maxOutputBytes);
         outputBytes += part.byteLength;
         output.push(part);
       }
     };
     let responsesTerminal = false;
     for (const frame of frames) {
+      if (frame.continuation) { applyContinuation(frame.delimiter, appendOutput); continue; }
       const payload = sseDataPayload(decoder.decode(frame.block));
       const isDone = payload === "[DONE]";
       if (responsesTerminal && !isDone) continue;
       const parsed = payload === null ? undefined : parseSsePayload(payload);
       // Observe on the client reader itself: a tee inspection branch may lag
       // behind EOF, so its log context cannot determine the outgoing terminal.
-      const evidence = reduceBareUpstreamEvidence(bareEvidence, parsed, options?.maskCredential);
-      const replay = evidence !== bareEvidence ? evidence?.verdict.replayProjection : undefined;
-      if (evidence !== undefined && evidence !== bareEvidence) {
-        bareEvidence = evidence;
-        upstreamError = evidence.verdict.message;
-        upstreamRefusalCode = evidence.verdict.refusalCode;
-        upstreamErrorType = evidence.verdict.errorType;
-        upstreamErrorCode = evidence.verdict.errorCode;
-      }
+      const replay = observeBareEvidence(parsed);
       const safetyBuffering = dropSafetyBuffering && parsed !== undefined
         ? codexSafetyBufferingBlockAction(parsed) : "keep";
-      if (safetyBuffering === "drop") continue;
+      if (safetyBuffering === "drop") { lastFrameDisposition = "dropped"; continue; }
       // An untyped policy envelope that loses to earlier typed evidence is not the turn's verdict.
       const typedBareSeen = bareEvidence?.typed === true;
       const policyError = parsed !== undefined && isPolicyRewriteType(parsed, typedBareSeen)
-        ? cyberPolicyTerminalError(parsed)
-        : undefined;
+        ? cyberPolicyTerminalError(parsed) : undefined;
       const terminalPayload = replay
         ? JSON.stringify({ type: "response.failed", response: { status: "failed", ...replay.fields } })
         : policyError ? policyFailurePayload(policyError, parsed, options?.maskCredential) : undefined;
       // An untyped envelope is evidence, not a Responses event: the client receives the terminal it
       // decides (as the WebSocket bridge already does), never the provider's raw diagnostic frame.
       // Its verdict was reduced above; a winning refusal is emitted as a terminal.
-      if (terminalPayload === undefined && parsed !== undefined && isUntypedBareUpstreamError(parsed)) continue;
+      if (terminalPayload === undefined && parsed !== undefined && isUntypedBareUpstreamError(parsed)) { lastFrameDisposition = "dropped"; continue; }
       let outboundBlock = terminalPayload !== undefined
         // A replay veto or untyped refusal gets a fresh block so upstream diagnostics in extension
         // lines cannot accompany the public error. A typed policy frame keeps its guarded lines.
@@ -453,17 +464,19 @@ export function createSseTerminalOutputBoundary(
         if (responsesTerminal) {
           if (!doneEmitted) appendOutput(outboundBlock, frame.delimiter);
           doneEmitted = true;
+          lastFrameDisposition = "dropped";
         } else if (!pendingDone) {
           // Do not expose a sentinel before a Responses terminal. If EOF
           // follows, the synthetic incomplete path owns the one sentinel;
           // if a terminal arrives later, this pending frame is emitted then.
           pendingDone = { block: outboundBlock, delimiter: frame.delimiter };
-        }
+          lastFrameDisposition = "pendingDone";
+        } else { lastFrameDisposition = "dropped"; }
         continue;
       }
       // Preserve every frame through the first Responses terminal. Every
       // later non-DONE frame is dropped.
-      if (!responsesTerminal) appendOutput(outboundBlock, frame.delimiter);
+      if (!responsesTerminal) { appendOutput(outboundBlock, frame.delimiter); lastFrameDisposition = "emitted"; }
       // An emitted failure ends the turn at this frame.
       if (!responsesTerminal && payload && (terminalPayload !== undefined || terminalStatusFromParsed(parsed, typedBareSeen))) {
         responsesTerminal = true;
@@ -474,10 +487,7 @@ export function createSseTerminalOutputBoundary(
         }
       }
     }
-    if (responsesTerminal) {
-      terminal = true;
-      framer.dispose();
-    }
+    if (responsesTerminal) { terminal = true; framer.dispose(); }
     return joinSseFrameBytes(output);
   };
 
@@ -579,6 +589,7 @@ export function relaySseWithFailedTail(
       try {
         for (;;) {
           const { done, value } = await reader.read();
+          if (closed) return;
           if (done) {
             const tail = terminalBoundary.finish();
             if (tail.byteLength > 0) controller.enqueue(tail);
@@ -641,6 +652,7 @@ export function relaySseWithFailedTail(
       }
     },
     cancel(reason) {
+      closed = true;
       terminalBoundary.dispose();
       if (onClientGone) onClientGone(reason);
       else upstream.abort(reason);
@@ -678,11 +690,10 @@ export function trackSseForRequestLog(
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
+        if (cancelled) return;
         if (done) {
-          if (!cancelled) {
-            inspector.finish();
-            if (!terminalReported) reportTerminal("incomplete");
-          }
+          inspector.finish();
+          if (!terminalReported) reportTerminal("incomplete");
           inspector.dispose();
           controller.close();
           return;
@@ -875,9 +886,10 @@ export function relaySseWithHeartbeat(
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
+        if (clientCancelled) return;
         if (done) {
           inspector.finish();
-          if (!terminalReported && !clientCancelled) reportTerminal("incomplete");
+          if (!terminalReported) reportTerminal("incomplete");
           cleanup();
           controller.close();
           return;

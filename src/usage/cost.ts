@@ -184,7 +184,7 @@ export function normalizeCostTokens(usage: OcxUsage): CostTokens | null {
       output,
       cacheRead,
       cacheWrite,
-      ...(typeof cacheWrite1h === "number" && finiteNonNegative(cacheWrite1h) && cacheWrite1h > 0
+      ...(typeof cacheWrite1h === "number" && finiteNonNegative(cacheWrite1h) && cacheWrite1h > 0 && cacheWrite > 0
         ? { cacheWrite1h: Math.min(cacheWrite1h, cacheWrite) } : {}),
     };
   }
@@ -196,12 +196,12 @@ export const CACHE_WRITE_1H_OVER_5M = 2 / 1.25;
 
 /** jawcode unit convention: USD per 1M tokens (jawcode stats/db.ts calculateCatalogCost). */
 export function calculateCost(tokens: CostTokens, cost4: Cost4): CostBreakdown {
-  const input = cost4.input * tokens.input / 1_000_000;
-  const output = cost4.output * tokens.output / 1_000_000;
-  const cacheRead = cost4.cacheRead * tokens.cacheRead / 1_000_000;
-  const write1h = Math.min(tokens.cacheWrite1h ?? 0, tokens.cacheWrite);
-  const cacheWrite = (cost4.cacheWrite * (tokens.cacheWrite - write1h)
-    + cost4.cacheWrite * CACHE_WRITE_1H_OVER_5M * write1h) / 1_000_000;
+  const clamp = (value: number | undefined): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+  const input = clamp(cost4.input) * clamp(tokens.input) / 1_000_000;
+  const output = clamp(cost4.output) * clamp(tokens.output) / 1_000_000;
+  const cacheRead = clamp(cost4.cacheRead) * clamp(tokens.cacheRead) / 1_000_000;
+  const writeTotal = clamp(tokens.cacheWrite), write1h = Math.min(clamp(tokens.cacheWrite1h), writeTotal), writeRate = clamp(cost4.cacheWrite);
+  const cacheWrite = (writeRate * (writeTotal - write1h) + writeRate * CACHE_WRITE_1H_OVER_5M * write1h) / 1_000_000;
   return { input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite };
 }
 
@@ -857,8 +857,9 @@ function resolveAttemptCost(
   // A token estimate is `rate x tokens / 1e6`, and the rate bound alone leaves a corrupt token
   // count free to produce `Infinity`, which JSON serializes as `null`. Fail closed instead of
   // returning an invented number.
-  if (!tokens || !costTokensWithinBound(tokens)) return null;
-  return { cost: calculateCost(tokens, cost4) };
+  if (!tokens || !costTokensWithinBound(tokens) || !validCost4(cost4)) return null;
+  const cost = calculateCost(tokens, cost4);
+  return Number.isFinite(cost.total) ? { cost } : null;
 }
 
 // Undefined delegates to the normal pricing path (including credits and operator overrides).
@@ -881,8 +882,9 @@ function confirmedFlexEstimate(
   const price: MatchedPrice = { provider, modelId: model, cost4, source: "expected", status: "verified",
     sourceRef: OPENAI_FLEX_PRICING_SOURCE, ...(base?.multiplier !== undefined ? { multiplier: base.multiplier } : {}),
     ...(base?.apiEquivalent ? { apiEquivalent: true } : {}) };
-  return { tokens, price, cost: calculateCost(tokens, cost4), estimated: isEstimated(input.usage, input.usageStatus, price.status),
-    ...(row.long ? { contextTier: "long" } : {}) };
+  const cost = validCost4(cost4) ? calculateCost(tokens, cost4) : null;
+  if (!cost || !Number.isFinite(cost.total)) return null;
+  return { tokens, price, cost, estimated: isEstimated(input.usage, input.usageStatus, price.status), ...(row.long ? { contextTier: "long" } : {}) };
 }
 
 export function estimateAttemptCost(
@@ -1109,7 +1111,7 @@ export function estimateRequestCost(
  * convention — TTFT is NOT subtracted; it is a separate metric, WP4).
  */
 export function tokensPerSecond(outputTokens: number, durationMs: number): number | null {
-  if (!finiteNonNegative(outputTokens) || !finiteNonNegative(durationMs)) return null;
-  if (outputTokens <= 0 || durationMs <= 0) return null;
-  return outputTokens / (durationMs / 1_000);
+  if (!finiteNonNegative(outputTokens) || !finiteNonNegative(durationMs) || outputTokens <= 0 || durationMs <= 0) return null;
+  const rate = outputTokens / (durationMs / 1_000);
+  return Number.isFinite(rate) ? rate : null;
 }

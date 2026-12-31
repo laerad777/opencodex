@@ -424,7 +424,7 @@ async function parseUsageTextCooperatively(text: string, signal: AbortSignal): P
       const line = batch[index]!;
       // The split leaves a trailing "" after the final newline; it occupies no bytes.
       const isLastLine = offset + index === lines.length - 1;
-      const lineBytes = Buffer.byteLength(line, "utf-8") + (isLastLine && line === "" ? 0 : 1);
+      const lineBytes = Buffer.byteLength(line, "utf-8") + (isLastLine ? 0 : 1);
       const parsed = parseUsageLines([line]);
       if (parsed.length === 0) {
         pendingSkippedBytes += lineBytes;
@@ -662,16 +662,12 @@ export async function readUsageSnapshotForManagement(maxReadBytes = MANAGEMENT_U
   const observedSize = observed?.size ?? 0;
   const existing = managementUsageReadInflight;
   const replacement = Boolean(existing && observedSize < existing.openedSize);
-  if (!replacement && existing?.key === key && Date.now() - existing.startedAt <= MANAGEMENT_USAGE_FLIGHT_STALE_MS) {
+  const now = Date.now();
+  if (!replacement && existing?.key === key && now - existing.startedAt <= MANAGEMENT_USAGE_FLIGHT_STALE_MS) {
     const shared = await existing.promise;
     return { ...shared, entries: shared.entries.slice() };
   }
-  if (existing && (existing.key !== key || replacement || Date.now() - existing.startedAt > MANAGEMENT_USAGE_FLIGHT_STALE_MS)) {
-    existing.abort.abort(new Error("management usage read superseded"));
-  } else if (existing) {
-    const shared = await existing.promise;
-    return { ...shared, entries: shared.entries.slice() };
-  }
+  if (existing) existing.abort.abort(new Error("management usage read superseded"));
   const abort = new AbortController();
   const retained = retainedUsageSnapshot;
   const reusable = retained
@@ -767,7 +763,8 @@ function parseUsageLines(lines: string[]): PersistedUsageEntry[] {
 
 /** Read only the newest `limit` usage.jsonl rows without loading the whole append-only file into memory. */
 export function readRecentUsageEntries(limit: number, configDir?: string): PersistedUsageEntry[] {
-  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const cappedLimit = Math.floor(limit);
+  if (!Number.isFinite(limit) || cappedLimit <= 0) return [];
   const path = usageLogPath(configDir);
   if (!usageLedgerExists(path)) return [];
   let ledger: UsageLedgerFile | undefined;
@@ -778,16 +775,17 @@ export function readRecentUsageEntries(limit: number, configDir?: string): Persi
     // Trace-sized rows need a larger per-row budget than the pre-trace ledger,
     // but startup hydration must never grow into an unbounded whole-file read.
     const maxWindowBytes = Math.min(size, RECENT_USAGE_MAX_READ_BYTES);
-    let windowBytes = Math.min(maxWindowBytes, Math.max(64 * 1024, Math.ceil(limit) * 20 * 1024));
+    let windowBytes = Math.min(maxWindowBytes, Math.max(64 * 1024, cappedLimit * 20 * 1024));
     while (true) {
       const start = Math.max(0, size - windowBytes);
       const buf = Buffer.alloc(size - start);
-      for (let filled = 0; filled < buf.length;) {
+      let filled = 0;
+      while (filled < buf.length) {
         const read = ledger.read(buf, filled, buf.length - filled, start + filled);
         if (read === 0) break;
         filled += read;
       }
-      let text = buf.toString("utf-8");
+      let text = buf.subarray(0, filled).toString("utf-8");
       if (start > 0) {
         const nl = text.indexOf("\n");
         if (nl < 0) {
@@ -802,7 +800,7 @@ export function readRecentUsageEntries(limit: number, configDir?: string): Persi
       // or partial lines are filtered out during parsing and we always return the
       // most recent N valid rows (not N physical lines minus corrupt ones).
       const entries = parseUsageLines(lines);
-      if (entries.length >= limit || start === 0 || windowBytes >= maxWindowBytes) return entries.slice(-limit);
+      if (entries.length >= cappedLimit || start === 0 || windowBytes >= maxWindowBytes) return entries.slice(-cappedLimit);
       windowBytes = Math.min(maxWindowBytes, windowBytes * 4);
     }
     return [];
