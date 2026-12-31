@@ -88,11 +88,12 @@ function withoutUserOverridden(
 }
 
 function withGeneratedRequestId(
+  input: RequestInfo | URL,
   init: RequestInit | undefined,
   pinnedRequestId: string,
   stableHeaders: Readonly<Record<string, string>>,
 ): RequestInit {
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
   for (const [name, value] of Object.entries(stableHeaders)) {
     if (!headers.has(name)) headers.set(name, value);
   }
@@ -179,7 +180,7 @@ export function resolveProviderTransport(
     markTlsContextTransparentExecutor(baseFetch);
   }
   const attemptFetch = ((input, init) =>
-    baseFetch(input, withGeneratedRequestId(init, requestId, sentStableHeaders))) as typeof globalThis.fetch;
+    baseFetch(input, withGeneratedRequestId(input, init, requestId, sentStableHeaders))) as typeof globalThis.fetch;
   // This wrapper only adds a header and forwards the init, so it carries a request-scoped proxy
   // option through to whatever it wraps — but only if what it wraps carries it too. A
   // configured executor owns its own routing and is not assumed to.

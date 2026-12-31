@@ -44,6 +44,7 @@ export interface RedeemResetResult {
 export function encodeVarint(value: number | bigint): Uint8Array {
   const bytes: number[] = [];
   let val = BigInt(value);
+  if (val < 0n) throw new RangeError("Protobuf varint value must be non-negative");
   while (val >= 0x80n) {
     bytes.push(Number((val & 0x7fn) | 0x80n));
     val >>= 7n;
@@ -106,6 +107,26 @@ export function encodeRedeemResetRequest(tokenId: string): Uint8Array {
   return out;
 }
 
+function skipProtobufField(bytes: Uint8Array, offset: number, wireType: number): number | undefined {
+  if (wireType === 0) return offset + decodeVarint(bytes, offset).bytesRead;
+  if (wireType === 1) {
+    if (offset + 8 > bytes.length) throw new Error("Truncated protobuf 64-bit field");
+    return offset + 8;
+  }
+  if (wireType === 2) return decodeLength(bytes, offset).end;
+  if (wireType === 5) {
+    if (offset + 4 > bytes.length) throw new Error("Truncated protobuf 32-bit field");
+    return offset + 4;
+  }
+  return undefined;
+}
+
+function formatEpochSeconds(seconds: number): string {
+  if (seconds <= 0) return "";
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : "";
+}
+
 function decodeTimestamp(bytes: Uint8Array): number {
   let offset = 0;
   let seconds = 0;
@@ -113,18 +134,17 @@ function decodeTimestamp(bytes: Uint8Array): number {
   while (offset < bytes.length) {
     const { value: tag, bytesRead: tagLen } = decodeVarint(bytes, offset);
     offset += tagLen;
-    const fieldNum = tag >> 3;
+    const fieldNum = Math.floor(tag / 8);
     const wireType = tag & 0x7;
 
     if (wireType === 0) {
       const { value, bytesRead } = decodeVarint(bytes, offset);
       offset += bytesRead;
       if (fieldNum === 1) seconds = value;
-    } else if (wireType === 2) {
-      const { end } = decodeLength(bytes, offset);
-      offset = end;
     } else {
-      break;
+      const next = skipProtobufField(bytes, offset, wireType);
+      if (next === undefined) break;
+      offset = next;
     }
   }
 
@@ -140,7 +160,7 @@ function decodeConsumerResetToken(bytes: Uint8Array): GrokResetCoupon | null {
   while (offset < bytes.length) {
     const { value: tag, bytesRead: tagLen } = decodeVarint(bytes, offset);
     offset += tagLen;
-    const fieldNum = tag >> 3;
+    const fieldNum = Math.floor(tag / 8);
     const wireType = tag & 0x7;
 
     if (wireType === 2) {
@@ -155,11 +175,10 @@ function decodeConsumerResetToken(bytes: Uint8Array): GrokResetCoupon | null {
       } else if (fieldNum === 30) {
         endSec = decodeTimestamp(sub);
       }
-    } else if (wireType === 0) {
-      const { bytesRead } = decodeVarint(bytes, offset);
-      offset += bytesRead;
     } else {
-      break;
+      const next = skipProtobufField(bytes, offset, wireType);
+      if (next === undefined) break;
+      offset = next;
     }
   }
 
@@ -167,8 +186,8 @@ function decodeConsumerResetToken(bytes: Uint8Array): GrokResetCoupon | null {
 
   return {
     tokenId,
-    validityStart: startSec > 0 ? new Date(startSec * 1000).toISOString() : "",
-    validityEnd: endSec > 0 ? new Date(endSec * 1000).toISOString() : "",
+    validityStart: formatEpochSeconds(startSec),
+    validityEnd: formatEpochSeconds(endSec),
   };
 }
 
@@ -179,7 +198,7 @@ export function decodeGetRemainingResetsResponse(payload: Uint8Array): GrokReset
   while (offset < payload.length) {
     const { value: tag, bytesRead: tagLen } = decodeVarint(payload, offset);
     offset += tagLen;
-    const fieldNum = tag >> 3;
+    const fieldNum = Math.floor(tag / 8);
     const wireType = tag & 0x7;
 
     if (wireType === 2) {
@@ -191,11 +210,10 @@ export function decodeGetRemainingResetsResponse(payload: Uint8Array): GrokReset
         const token = decodeConsumerResetToken(sub);
         if (token) tokens.push(token);
       }
-    } else if (wireType === 0) {
-      const { bytesRead } = decodeVarint(payload, offset);
-      offset += bytesRead;
     } else {
-      break;
+      const next = skipProtobufField(payload, offset, wireType);
+      if (next === undefined) break;
+      offset = next;
     }
   }
 

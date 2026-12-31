@@ -1,8 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { createCommandCodeAdapter } from "../../src/adapters/command-code";
-import { commandCodeReasoningEfforts, refreshCommandCodeReasoningEfforts, resetCommandCodeReasoningEffortsForTest } from "../../src/providers/command-code-efforts";
+import {
+  commandCodeReasoningEfforts,
+  PROFILE_PAGE_MAX_BYTES,
+  refreshCommandCodeReasoningEfforts,
+  resetCommandCodeReasoningEffortsForTest,
+} from "../../src/providers/command-code-efforts";
 import { PROVIDER_REGISTRY } from "../../src/providers/registry";
 import type { OcxParsedRequest } from "../../src/types";
+import { createTestTranslatorBudget } from "../helpers/translator-budget";
 
 const measured: Array<[string, string[]]> = [
   ["deepseek/deepseek-v4.1-flash", ["low", "medium", "high", "xhigh", "max"]],
@@ -92,4 +98,121 @@ test("the first rejected send for a measured row retries without its effort", as
   expect(sends.every(send => send.url.endsWith("/v1/generate"))).toBe(true);
   expect(JSON.parse(sends[1]!.body).params).not.toHaveProperty("reasoning_effort");
   expect(commandCodeReasoningEfforts("moonshotai/Kimi-K3")).toEqual(["low", "medium", "high", "xhigh"]);
+});
+
+test("command-code stream handles empty rawFinishReason, nested error envelopes, usage edge cases, and malformed frames", async () => {
+  const errResp = new Response([
+    "event: message",
+    ": keepalive",
+    "null",
+    "[1,2,3]",
+    "{broken",
+    "",
+    JSON.stringify({ type: "tool-call", toolCallId: "", toolName: "", input: { a: 1 } }),
+    JSON.stringify({
+      type: "finish",
+      rawFinishReason: "",
+      finishReason: "error",
+      totalUsage: {
+        inputTokens: 12,
+        outputTokens: Number.NaN,
+        cachedInputTokens: 4,
+        outputTokenDetails: { reasoningTokens: 7 },
+      },
+    }),
+  ].join("\n"));
+
+  const events = [];
+  for await (const event of adapter.parseStream(errResp, createTestTranslatorBudget())) events.push(event);
+  expect(events[0]).toMatchObject({ type: "tool_call_start", name: "tool" });
+  expect((events[0] as { id: string }).id.length).toBeGreaterThan(0);
+  expect(events[1]).toEqual({ type: "tool_call_delta", arguments: '{"a":1}' });
+  expect(events[2]).toEqual({ type: "tool_call_end" });
+  expect(events[3]).toEqual({
+    type: "error",
+    message: 'Command Code upstream ended the turn with finishReason "error"',
+    status: 502,
+    errorType: "upstream_error",
+    usage: {
+      inputTokens: 12,
+      outputTokens: 0,
+      totalTokens: 12,
+      cachedInputTokens: 4,
+      cacheReadInputTokens: 4,
+      reasoningOutputTokens: 7,
+    },
+  });
+
+  const topMessageErr = new Response([
+    JSON.stringify({ type: "error", message: "top-level stream failure" }),
+    JSON.stringify({ type: "error", error: { error: { message: "nested stream failure" } } }),
+    JSON.stringify({ type: "finish", rawFinishReason: "", finishReason: "tool-calls", usage: { inputTokens: -5, outputTokens: Infinity } }),
+  ].join("\n"));
+  const events2 = [];
+  for await (const event of adapter.parseStream(topMessageErr, createTestTranslatorBudget())) events2.push(event);
+  expect(events2).toEqual([
+    { type: "error", message: "top-level stream failure", status: 502 },
+    { type: "error", message: "nested stream failure", status: 502 },
+    { type: "done", usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, stopReason: "tool-calls" },
+  ]);
+});
+
+test("command-code fetchResponse re-throws caller abort during 400 effort inspection and profile refresh", async () => {
+  const abortController = new AbortController();
+  const reason = new Error("caller aborted effort check");
+  const bodyAbortAdapter = createCommandCodeAdapter({
+    adapter: "command-code",
+    baseUrl: "https://api.commandcode.ai",
+    apiKey: "synthetic-command-key",
+    fetch: (async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":"unsupported'));
+        abortController.abort(reason);
+      },
+    }), { status: 400 })) as typeof globalThis.fetch,
+  } as Parameters<typeof createCommandCodeAdapter>[0] & { fetch: typeof globalThis.fetch });
+
+  const built = await bodyAbortAdapter.buildRequest(request("deepseek/deepseek-v4-flash", "max"));
+  await expect(bodyAbortAdapter.fetchResponse(built, { abortSignal: abortController.signal })).rejects.toBe(reason);
+
+  const profileController = new AbortController();
+  const profileReason = new Error("caller aborted profile fetch");
+  const profileAbortAdapter = createCommandCodeAdapter({
+    adapter: "command-code",
+    baseUrl: "https://api.commandcode.ai",
+    apiKey: "synthetic-command-key",
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("commandcode.ai/models/")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+          profileController.abort(profileReason);
+        });
+      }
+      return new Response(JSON.stringify({ error: "unsupported reasoning_effort" }), { status: 400 });
+    }) as typeof globalThis.fetch,
+  } as Parameters<typeof createCommandCodeAdapter>[0] & { fetch: typeof globalThis.fetch });
+
+  const built2 = await profileAbortAdapter.buildRequest(request("deepseek/deepseek-v4-flash", "max"));
+  await expect(profileAbortAdapter.fetchResponse(built2, { abortSignal: profileController.signal })).rejects.toBe(profileReason);
+});
+
+test("refreshCommandCodeReasoningEfforts rejects oversized truncated profile pages and oversized credit refusals fail open", async () => {
+  const oversizedPage = "Reasoning efforts high are supported; no mapping." + "x".repeat(PROFILE_PAGE_MAX_BYTES + 1024);
+  expect(await refreshCommandCodeReasoningEfforts("deepseek/deepseek-v4-flash", async () => new Response(oversizedPage)))
+    .toBeUndefined();
+
+  const creditAdapter = createCommandCodeAdapter({
+    adapter: "command-code",
+    baseUrl: "https://api.commandcode.ai",
+    authMode: "oauth",
+    apiKey: "synthetic-command-key",
+    fetch: (async () => Response.json({
+      success: false,
+      error: { code: "BAD_REQUEST", message: "You have insufficient credits to make this request." + " ".repeat(9000) },
+    }, { status: 400 })) as typeof globalThis.fetch,
+  } as Parameters<typeof createCommandCodeAdapter>[0] & { fetch: typeof globalThis.fetch });
+  const built = await creditAdapter.buildRequest(request("deepseek/deepseek-v4-flash", "high"));
+  const res = await creditAdapter.fetchResponse(built);
+  expect(res.status).toBe(400);
+  expect(res.headers.get("x-opencodex-refusal")).toBeNull();
 });

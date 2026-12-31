@@ -517,4 +517,65 @@ describe("grok reset coupons", () => {
     expect(callCount).toBe(2);
     expect(tokenUsed).toBe("Bearer refreshed-fresh-token");
   });
+
+  it("skips fixed64/fixed32 protobuf fields, rejects negative varints, and guards out-of-range timestamps", () => {
+    expect(() => encodeVarint(-1)).toThrow(RangeError);
+    expect(() => encodeVarint(-5n)).toThrow(RangeError);
+
+    const tokenIdBytes = new TextEncoder().encode("tok_after_fixed");
+    const bigTsSec = encodeVarint(9_000_000_000_000);
+    const bigTs = new Uint8Array(1 + bigTsSec.length);
+    bigTs[0] = (1 << 3) | 0;
+    bigTs.set(bigTsSec, 1);
+
+    const tokenPayload = combineFrames(
+      new Uint8Array([(1 << 3) | 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+      new Uint8Array([(2 << 3) | 5, 1, 2, 3, 4]),
+      new Uint8Array([(10 << 3) | 2, tokenIdBytes.length]),
+      tokenIdBytes,
+      encodeVarint((20 << 3) | 2),
+      encodeVarint(bigTs.length),
+      bigTs,
+    );
+    const responsePayload = combineFrames(
+      new Uint8Array([(1 << 3) | 5, 9, 8, 7, 6]),
+      new Uint8Array([(10 << 3) | 2]),
+      encodeVarint(tokenPayload.length),
+      tokenPayload,
+    );
+    const tokens = decodeGetRemainingResetsResponse(responsePayload);
+    expect(tokens).toEqual([{ tokenId: "tok_after_fixed", validityStart: "", validityEnd: "" }]);
+
+    expect(() => decodeGetRemainingResetsResponse(new Uint8Array([(1 << 3) | 1, 1, 2, 3])))
+      .toThrow("Truncated protobuf 64-bit field");
+    expect(() => decodeGetRemainingResetsResponse(new Uint8Array([(1 << 3) | 5, 1, 2])))
+      .toThrow("Truncated protobuf 32-bit field");
+  });
+
+  it("handles prototype property names as literal operationIds in the coupon ledger", () => {
+    const ledgerPath = grokCouponJournalPath(tempDir);
+    for (const operationId of ["toString", "constructor", "__proto__"]) {
+      const opened = openGrokResetCouponOperation({
+        accountId: "acc-proto",
+        tokenId: `tok-${operationId}`,
+        operationId,
+      }, 1_700_000_000_000, ledgerPath);
+      expect(opened).toMatchObject({ kind: "execute", accountId: "acc-proto", operationId });
+      expect(markGrokResetCouponAttempt(operationId, `tok-${operationId}`, 1_700_000_000_001, ledgerPath)).toBe(true);
+      expect(recordGrokResetCouponSettlement({
+        operationId,
+        accountId: "acc-proto",
+        tokenId: `tok-${operationId}`,
+        code: "redeemed",
+        status: "success",
+        expectedStatus: "attempted",
+      }, 1_700_000_000_002, ledgerPath)).toBe(true);
+      const replayed = openGrokResetCouponOperation({
+        accountId: "acc-proto",
+        tokenId: `tok-${operationId}`,
+        operationId,
+      }, 1_700_000_000_003, ledgerPath);
+      expect(replayed).toMatchObject({ kind: "replay", code: "redeemed", operationId });
+    }
+  });
 });

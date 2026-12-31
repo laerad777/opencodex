@@ -41,7 +41,7 @@ export function grokConfigPath(grokHome?: string): string {
 function tomlStringValue(line: string): string | undefined {
   const match = /^[A-Za-z_]+\s*=\s*"((?:[^"\\]|\\.)*)"\s*$/.exec(line.trim());
   if (!match) return undefined;
-  return match[1]!.replace(/\\(["\\])/g, "$1");
+  try { return JSON.parse(`"${match[1]!}"`) as string; } catch { return undefined; }
 }
 
 export function readGrokStatus(opts: { grokHome?: string } = {}): GrokStatus {
@@ -57,7 +57,7 @@ export function readGrokStatus(opts: { grokHome?: string } = {}): GrokStatus {
   // Line-anchored like findManagedRegion: marker-shaped text inside TOML string
   // data (e.g. a provider-supplied model id) is not a fence boundary.
   const markerLine = (marker: string): RegExp =>
-    new RegExp(`^[ \\t]*${marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "gm");
+    new RegExp(`^[ \\t]*${marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*(?=\\r?$)`, "gm");
   const beginMatch = markerLine(BEGIN_MARKER).exec(content);
   if (!beginMatch) return { configPath, present: false, baseUrl: null, models: [] };
   const endRe = markerLine(END_MARKER);

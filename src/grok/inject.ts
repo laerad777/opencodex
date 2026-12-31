@@ -66,7 +66,7 @@ export function isDirectory(path: string): boolean {
 /** INTERNAL API — see `ManagedRegion` above. Not a public fence-parsing surface. */
 export function findManagedRegion(content: string): ManagedRegion | null {
   const markerLine = (marker: string): RegExp =>
-    new RegExp(`^[ \\t]*${marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "gm");
+    new RegExp(`^[ \\t]*${marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*(?=\\r?$)`, "gm");
   const begin = markerLine(BEGIN_MARKER).exec(content);
   if (!begin) return null;
   const end = markerLine(END_MARKER);

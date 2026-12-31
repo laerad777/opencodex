@@ -1,4 +1,5 @@
 /** OpenCode Zen short-window rate-limit guidance. */
+import { parseRetryAfterFromMessage } from "../lib/errors";
 import { validateClientRetryAfterHeader } from "../lib/retry-after";
 import { registryEntryForProviderDestination } from "./registry";
 
@@ -74,14 +75,14 @@ export function enrichOpenCodeZenRateLimitMessage(
   if (!isOpenCodeZenRateLimitProvider(opts)) return message;
   const errorText = `${opts.upstreamErrorType ?? ""} ${opts.upstreamErrorCode ?? ""} ${message}`.replace(/[_-]/g, " ");
   if (/\b(?:quota|billing)\b|\busage\s+limit\b|\binsufficient\s+(?:credits?|balance|funds)\b|\b(?:credits?|balance)\s+(?:exhausted|depleted)\b/i.test(errorText)) return message;
-  if (opts.upstreamErrorType !== "rate_limit_error" && !/rate\s*limit/i.test(message)) return message;
+  if (opts.upstreamErrorType !== "rate_limit_error" && !/rate\s*limit/i.test(errorText)) return message;
   if (message.includes(ENRICHMENT_MARKER)) return message;
 
   const upstreamRetry = validateClientRetryAfterHeader(
     opts.upstreamRetryAfter,
     opts.now ?? Date.now(),
   );
-  const retryHint = upstreamRetry || /try again in \d/i.test(message)
+  const retryHint = upstreamRetry || parseRetryAfterFromMessage(message) !== undefined
     ? ""
     : ` Try again in ${OPENCODE_ZEN_SYNTHETIC_RETRY_AFTER_SEC}s.`;
   const paceHint = supportsOpenCodeZenRetryOn429Guidance(opts)

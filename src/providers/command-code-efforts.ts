@@ -1,3 +1,4 @@
+import { clearableDeadline } from "../lib/abort";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 
 /** Keys must match the EXACT upstream /provider/v1/models ids (GLM ships as `zai-org/GLM-5.3`, not `zai-org/glm-5.3`). */
@@ -272,6 +273,7 @@ export async function refreshCommandCodeReasoningEfforts(
   fetchFn: typeof globalThis.fetch = globalThis.fetch,
   rejectedEffort?: string,
   destination = DEFAULT_EFFORT_DESTINATION,
+  signal?: AbortSignal,
 ): Promise<readonly string[] | undefined> {
   const key = cacheKey(modelId, destination);
   let profile: { efforts: readonly string[]; profileUrl?: string } | undefined;
@@ -288,16 +290,17 @@ export async function refreshCommandCodeReasoningEfforts(
     rejectedEfforts.set(key, rejected);
   }
   if (!profile.profileUrl) return commandCodeReasoningEfforts(modelId, destination);
+  const deadline = clearableDeadline(10_000, signal);
   try {
     const response = await fetchFn(profile.profileUrl, {
       headers: { Accept: "text/html" },
-      signal: AbortSignal.timeout(10_000),
+      signal: deadline.signal,
     });
     if (!response.ok) return undefined;
     // Bound the profile page before parsing: a large or malformed page must not allocate unbounded memory
     // on the request path.
-    const observed = await readBoundedResponseBody(response, { maxBytes: PROFILE_PAGE_MAX_BYTES });
-    if (!observed.displaySafe) return undefined;
+    const observed = await readBoundedResponseBody(response, { signal: deadline.signal, maxBytes: PROFILE_PAGE_MAX_BYTES });
+    if (!observed.displaySafe || observed.truncated) return undefined;
     const efforts = parsedProfileEfforts(observed.text, modelId);
     if (efforts === undefined) return undefined;
     const accepted = commandCodeReasoningEfforts(modelId, destination) ?? [];
@@ -305,8 +308,11 @@ export async function refreshCommandCodeReasoningEfforts(
       .filter(effort => !rejectedEfforts.get(key)?.has(effort));
     refreshedEfforts.set(key, merged);
     return merged;
-  } catch {
+  } catch (error) {
+    if (signal?.aborted && error === signal.reason) throw error;
     return undefined;
+  } finally {
+    deadline.clear();
   }
 }
 

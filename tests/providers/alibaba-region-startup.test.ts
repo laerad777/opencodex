@@ -96,3 +96,60 @@ test("a backup failure prevents the migration from saving", () => {
   })).toThrow(AlibabaBackupIntegrityError);
   expect(saved).toEqual([]);
 });
+
+test("projectAlibabaRegionMigration ignores Beijing endpoints and isolates cloned user fields", () => {
+  const beijingOnly = {
+    port: 10100,
+    defaultProvider: "alibaba-token-plan",
+    providers: {
+      "alibaba-token-plan": { adapter: "openai-chat", apiKey: "sk-cn", baseUrl: "https://coding.dashscope.aliyuncs.com/v1" },
+    },
+  } as unknown as OcxConfig;
+  expect(projectAlibabaRegionMigration(beijingOnly)).toEqual({ config: beijingOnly, changed: false, warnings: [] });
+
+  const original = {
+    port: 10100,
+    defaultProvider: "alibaba-token-plan",
+    providers: {
+      "alibaba-token-plan": {
+        adapter: "openai-chat",
+        apiKey: "sk-intl-key",
+        apiKeyPool: [{ key: "sk-pool-1" }],
+        modelCosts: { "qwen3.5-plus": { input: 1, output: 2 } },
+        baseUrl: `  ${INTL_URL.toUpperCase()}/// `,
+        defaultModel: "not-in-intl-catalog",
+        selectedModels: ["not-in-intl-catalog"],
+        note: "my custom alibaba note",
+      },
+    },
+  } as unknown as OcxConfig;
+
+  const projection = projectAlibabaRegionMigration(original);
+  expect(projection.changed).toBe(true);
+  const intl = projection.config.providers["alibaba-token-plan-intl"]!;
+  expect(intl.note).toBe("my custom alibaba note");
+  expect(intl.defaultModel).not.toBe("not-in-intl-catalog");
+  expect(intl.selectedModels).toBeUndefined();
+
+  (intl.apiKeyPool as Array<{ key: string }>).push({ key: "mutated" });
+  expect(original.providers["alibaba-token-plan"]?.apiKeyPool).toEqual([{ key: "sk-pool-1" }]);
+  (intl.modelCosts as Record<string, unknown>)["mutated"] = { input: 9, output: 9 };
+  expect(original.providers["alibaba-token-plan"]?.modelCosts).not.toHaveProperty("mutated");
+});
+
+test("projectAlibabaRegionMigration aborts without mutating original config on reference collision", () => {
+  const original = {
+    ...migratableConfig(),
+    disabledModels: ["alibaba-token-plan/qwen3.5-plus"],
+    modelOverrides: {
+      "alibaba-token-plan": { defaultModel: "a" },
+      "alibaba-token-plan-intl": { defaultModel: "b" },
+    },
+  } as unknown as OcxConfig;
+  const result = projectAlibabaRegionMigration(original);
+  expect(result.changed).toBe(false);
+  expect(result.config).toBe(original);
+  expect(result.warnings.length).toBeGreaterThanOrEqual(1);
+  expect(original.providers["alibaba-token-plan"]).toBeDefined();
+  expect(original.providers["alibaba-token-plan-intl"]).toBeUndefined();
+});

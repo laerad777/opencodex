@@ -96,8 +96,9 @@ export function projectAlibabaRegionMigration(config: OcxConfig): AlibabaRegionM
   }
 
   const projected = structuredClone(config);
+  const clonedBeijing = projected.providers[BEIJING_ID]!;
   delete projected.providers[BEIJING_ID];
-  projected.providers[INTL_ID] = buildIntlRow(beijing);
+  projected.providers[INTL_ID] = buildIntlRow(clonedBeijing);
   const { changed: rewritten, collisions } = rewriteProviderReferences(projected, BEIJING_ID, INTL_ID);
   // The rewriter is not transactional, so the clone is already partly rewritten
   // here. Returning the ORIGINAL config discards it.

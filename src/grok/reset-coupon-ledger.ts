@@ -52,18 +52,27 @@ export function grokCouponJournalPath(customDir?: string): string {
   return join(dir, "grok-reset-coupon-ledger.json");
 }
 
+function nullProtoOperations(
+  entries: Iterable<[string, GrokResetCouponOperationState]>,
+): Record<string, GrokResetCouponOperationState> {
+  const operations: Record<string, GrokResetCouponOperationState> = Object.create(null);
+  for (const [id, op] of entries) operations[id] = op;
+  return operations;
+}
+
 function readGrokCouponLedger(filePath: string): GrokResetCouponLedger {
   let raw: string;
   try { raw = readFileSync(filePath, "utf-8"); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 2, operations: {} };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 2, operations: Object.create(null) };
     throw new Error("Grok coupon ledger is unavailable; existing records were preserved.");
   }
   try {
     const parsed = JSON.parse(raw) as Omit<GrokResetCouponLedger, "version"> & { version: unknown };
     if (!parsed || (parsed.version !== 1 && parsed.version !== 2) || !parsed.operations
       || typeof parsed.operations !== "object" || Array.isArray(parsed.operations)) throw new Error();
-    for (const op of Object.values(parsed.operations)) {
+    const operations = nullProtoOperations(Object.entries(parsed.operations));
+    for (const op of Object.values(operations)) {
       if (!op || typeof op.accountId !== "string" || !op.accountId
         || !["open", "attempted", "settled", "failed"].includes(op.status)
         || !Number.isFinite(op.createdAt) || !Number.isFinite(op.updatedAt)
@@ -72,7 +81,7 @@ function readGrokCouponLedger(filePath: string): GrokResetCouponLedger {
         || (op.tokenValidityEnd !== undefined && !Number.isFinite(op.tokenValidityEnd))) throw new Error();
     }
     if (parsed.version === 1) {
-      for (const op of Object.values(parsed.operations)) {
+      for (const op of Object.values(operations)) {
         // Old opens (and transport failures recorded as failed) may already
         // have dispatched. Only version-two opens prove pre-dispatch state.
         if (op.status === "open" || (op.status === "failed" && op.code === "redeem_failed")) {
@@ -85,10 +94,10 @@ function readGrokCouponLedger(filePath: string): GrokResetCouponLedger {
     }
     // Only a settled or failed record carries an outcome. An open or attempted
     // record with a code would replay an unconfirmed result as definitive.
-    for (const op of Object.values(parsed.operations)) {
+    for (const op of Object.values(operations)) {
       if ((op.status === "open" || op.status === "attempted") && op.code !== undefined) throw new Error();
     }
-    return { version: 2, operations: parsed.operations };
+    return { version: 2, operations };
   } catch {
     throw new Error("Grok coupon ledger is unreadable; existing records were preserved.");
   }
@@ -96,7 +105,7 @@ function readGrokCouponLedger(filePath: string): GrokResetCouponLedger {
 
 function writeGrokCouponLedger(filePath: string, ledger: GrokResetCouponLedger, now = Date.now()): void {
   const retentionCutoff = now - 30 * 24 * 60 * 60_000;
-  ledger.operations = Object.fromEntries(
+  ledger.operations = nullProtoOperations(
     Object.entries(ledger.operations).filter(([, op]) => op.updatedAt > retentionCutoff),
   );
   atomicWriteFileStreamed(filePath, descriptor => writeFileSync(descriptor, JSON.stringify(ledger, null, 2)), {
@@ -144,7 +153,7 @@ export function openGrokResetCouponOperation(
     // (the prune path inside writeGrokCouponLedger is never reached when all
     // openings are rejected).
     const retentionCutoff = now - 30 * 24 * 60 * 60_000;
-    ledger.operations = Object.fromEntries(
+    ledger.operations = nullProtoOperations(
       Object.entries(ledger.operations).filter(([, op]) => op.updatedAt > retentionCutoff),
     );
 
@@ -299,7 +308,7 @@ export function refuseGrokResetCouponBeforeOpen(
     const filePath = journalPath ?? grokCouponJournalPath();
     const ledger = readGrokCouponLedger(filePath);
     const retentionCutoff = now - 30 * 24 * 60 * 60_000;
-    ledger.operations = Object.fromEntries(
+    ledger.operations = nullProtoOperations(
       Object.entries(ledger.operations).filter(([, op]) => op.updatedAt > retentionCutoff),
     );
     const existing = ledger.operations[refusal.operationId];

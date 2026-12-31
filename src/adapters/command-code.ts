@@ -344,24 +344,25 @@ async function commandCodeConfig(cwd: string | undefined): Promise<Record<string
 function usage(value: unknown): OcxUsage | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const row = value as Record<string, unknown>;
-  const inputTokens = typeof row.inputTokens === "number" ? row.inputTokens : 0;
-  const outputTokens = typeof row.outputTokens === "number" ? row.outputTokens : 0;
-  const details = row.inputTokenDetails && typeof row.inputTokenDetails === "object" && !Array.isArray(row.inputTokenDetails)
-    ? row.inputTokenDetails as Record<string, unknown> : {};
-  const cachedInputTokens = typeof details.cacheReadTokens === "number" ? details.cacheReadTokens : undefined;
-  const cacheCreationInputTokens = typeof details.cacheWriteTokens === "number" ? details.cacheWriteTokens : undefined;
-  return {
-    inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
+  const num = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const obj = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+  const inputTokens = num(row.inputTokens) ?? 0, outputTokens = num(row.outputTokens) ?? 0;
+  const inDetails = obj(row.inputTokenDetails), outDetails = obj(row.outputTokenDetails);
+  const cachedInputTokens = num(inDetails.cacheReadTokens) ?? num(row.cachedInputTokens);
+  const cacheCreationInputTokens = num(inDetails.cacheWriteTokens);
+  const reasoningOutputTokens = num(outDetails.reasoningTokens) ?? num(row.reasoningTokens);
+  return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
     ...(cachedInputTokens !== undefined ? { cachedInputTokens, cacheReadInputTokens: cachedInputTokens } : {}),
     ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
-  };
+    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}) };
 }
 
 function eventError(value: unknown): string {
   if (typeof value === "string" && value) return value;
   if (value && typeof value === "object" && !Array.isArray(value)) {
-    const message = (value as Record<string, unknown>).message;
-    if (typeof message === "string" && message) return message;
+    const record = value as Record<string, unknown>;
+    if (typeof record.message === "string" && record.message) return record.message;
+    if (record.error !== undefined) return eventError(record.error);
   }
   return "Command Code stream error";
 }
@@ -479,12 +480,8 @@ async function normalizeCommandCodeCreditRefusal(
 ): Promise<Response> {
   if (!oauth || response.status !== 400) return response;
   try {
-    const observed = await readBoundedResponseBody(response.clone(), {
-      signal,
-      maxBytes: 8 * 1024,
-      fatalUtf8: true,
-    });
-    if (!observed.displaySafe) return response;
+    const observed = await readBoundedResponseBody(response.clone(), { signal, maxBytes: 8 * 1024, fatalUtf8: true });
+    if (!observed.displaySafe || observed.truncated) return response;
     const payload = JSON.parse(observed.text);
     if (payload?.success !== false || payload.error?.code !== "BAD_REQUEST"
       || typeof payload.error?.message !== "string"
@@ -526,11 +523,7 @@ async function normalizeCommandCodePlanRefusal(
 ): Promise<Response> {
   if (response.status !== 403) return response;
   try {
-    const observed = await readBoundedResponseBody(response.clone(), {
-      signal,
-      maxBytes: 8 * 1024,
-      fatalUtf8: true,
-    });
+    const observed = await readBoundedResponseBody(response.clone(), { signal, maxBytes: 8 * 1024, fatalUtf8: true });
     if (!observed.displaySafe || observed.truncated) return response;
     const payload = JSON.parse(observed.text);
     if (payload?.success !== false || payload.error?.code !== "FORBIDDEN"
@@ -574,11 +567,7 @@ async function normalizeCommandCodeUpgradeRefusal(
 ): Promise<Response> {
   if (response.status !== 403) return response;
   try {
-    const observed = await readBoundedResponseBody(response.clone(), {
-      signal,
-      maxBytes: 8 * 1024,
-      fatalUtf8: true,
-    });
+    const observed = await readBoundedResponseBody(response.clone(), { signal, maxBytes: 8 * 1024, fatalUtf8: true });
     if (!observed.displaySafe || observed.truncated) return response;
     const payload = JSON.parse(observed.text);
     if (payload?.success !== false || payload.error?.code !== "upgrade_required") return response;
@@ -754,12 +743,14 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
         const observed = await readBoundedResponseBody(response.clone(), { signal: ctx?.abortSignal, maxBytes: 8 * 1024 });
         if (!observed.displaySafe) return response;
         body = observed.text;
-      } catch { return response; }
-      if (!isReasoningEffortRejection(response.status, body)) return response;
-      if (typeof modelId !== "string") return response;
+      } catch (error) {
+        if (ctx?.abortSignal?.aborted && error === ctx.abortSignal.reason) throw error;
+        return response;
+      }
+      if (!isReasoningEffortRejection(response.status, body) || typeof modelId !== "string") return response;
       // An operator who wrote this ladder authorized the rung deliberately.
       if (operatorChoseCommandCodeLadder(provider, canonicalCommandCodeModelId(modelId))) return response;
-      const refreshed = await refreshCommandCodeReasoningEfforts(modelId, executor, currentEffort, provider.baseUrl);
+      const refreshed = await refreshCommandCodeReasoningEfforts(modelId, executor, currentEffort, provider.baseUrl, ctx?.abortSignal);
       if (!refreshed || refreshed.includes(currentEffort)) return response;
       const retry = requestWithoutReasoningEffort(request);
       if (!retry) return response;
@@ -790,8 +781,8 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
             else yield thinking;
           } break;
           case "tool-call": {
-            const id = typeof event.toolCallId === "string" ? event.toolCallId : randomUUID();
-            const name = typeof event.toolName === "string" ? event.toolName : "tool";
+            const id = typeof event.toolCallId === "string" && event.toolCallId ? event.toolCallId : randomUUID();
+            const name = typeof event.toolName === "string" && event.toolName ? event.toolName : "tool";
             const input = event.input ?? event.args ?? {};
             // MiMo markup the gateway echoed as text for this same call must not reach the client.
             if (restoreMiMoTools) {
@@ -819,7 +810,7 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
             if (sawFinish) break;
             sawFinish = true;
             const usageValue = event.totalUsage ?? event.usage;
-            let stopReason = typeof event.rawFinishReason === "string" ? event.rawFinishReason : typeof event.finishReason === "string" ? event.finishReason : undefined;
+            let stopReason = typeof event.rawFinishReason === "string" && event.rawFinishReason ? event.rawFinishReason : typeof event.finishReason === "string" && event.finishReason ? event.finishReason : undefined;
             // The AI SDK's `error` finish reason means the generation failed upstream, not that it
             // stopped.
             if (stopReason === "error") {
@@ -846,7 +837,7 @@ export function createCommandCodeAdapter(provider: OcxProviderConfig): ProviderA
           }
           case "error": {
             yield* emitOrderedToolEvents(toolText.releaseAll(), budget);
-            const message = eventError(event.error);
+            const message = eventError(event.error ?? event.message);
             if (isMissingToolResultError(message)) {
               // Provider-side tool-result validation: the request carried an assistant tool
               // call the upstream refused to accept. This is not a network/stream stall; the
