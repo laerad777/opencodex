@@ -27,6 +27,7 @@ import { ProviderApiKeyPausedError } from "./api-key-pause-state";
 import { cachedApiKeyQuota } from "./quota-key-accounts";
 import { isDisplayOnlyQuota } from "./quota-types";
 import { turnReplayRefusal } from "../lib/turn-replay-gate";
+import { parseHttpDate } from "../lib/http-date";
 import { CONCURRENT_LIMIT_COOLDOWN_MS, isConcurrentRequestLimit } from "../routing/concurrent-limit";
 
 const DEFAULT_COOLDOWN_MS = 60_000;
@@ -200,10 +201,9 @@ export function parseQuotaResetAt(body: string | null | undefined, now = Date.no
   // `will reset at 2026-09-09 03:30:06` / `... at 2026-09-09T03:30:06Z` / `resets at <date>`
   const match = /reset[s]?\s+at\s+([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?)/i.exec(message);
   if (!match) return undefined;
-  // Pin a bare `YYYY-MM-DD hh:mm:ss` to UTC explicitly.
-  const raw = match[1].includes("T") || /(?:Z|[+-][0-9]{2}:?[0-9]{2})$/.test(match[1])
-    ? match[1]
-    : `${match[1].replace(" ", "T")}Z`;
+  // Pin bare `YYYY-MM-DD`, `YYYY-MM-DD hh:mm:ss`, and `YYYY-MM-DDThh:mm:ss` to UTC explicitly.
+  const raw = /(?:Z|[+-][0-9]{2}:?[0-9]{2})$/i.test(match[1]) ? match[1]
+    : match[1].length === 10 ? `${match[1]}T00:00:00Z` : `${match[1].replace(" ", "T")}Z`;
   if (!isRealCalendarDate(match[1])) return undefined;
   const at = Date.parse(raw);
   if (!Number.isFinite(at)) return undefined;
@@ -274,8 +274,8 @@ function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): 
       return Math.min(Math.max(Math.ceil(seconds * 1000), 1), MAX_COOLDOWN_MS);
     }
   }
-  const timestamp = Date.parse(text);
-  if (!Number.isFinite(timestamp)) return undefined;
+  const timestamp = parseHttpDate(text, now, { legacy: true });
+  if (timestamp === undefined) return undefined;
   const delay = timestamp - now;
   // A valid HTTP-date whose retry time has already passed is an immediate retry, exactly like
   // numeric `Retry-After: 0` — never a malformed-header fallback to the fixed interval.
@@ -1018,7 +1018,7 @@ export function rotateProviderTransportOnAnthropicBilling(
   routedProvider: OcxProviderTransport,
   options: Omit<RotateProviderTransportOptions, "retryAfter"> = {},
 ): OcxProviderTransport | null {
-  if (routedProvider.adapter !== "anthropic"
+  if (turnReplayRefusal() !== undefined || routedProvider.adapter !== "anthropic"
     || (routedProvider.authMode !== undefined && routedProvider.authMode !== "key")
     || !hasKeyPoolFailover(routedProvider)) return null;
   const headerShape = (provider: OcxProviderConfig) => JSON.stringify(Object.entries(provider.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)));

@@ -8,7 +8,9 @@ import {
 } from "./retry-after-delay";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { generationAlreadyReconciled, generationWriterIsStale } from "../lib/generation-fence";
-export { isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity } from "./budget-exhaustion";
+import { isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity } from "./budget-exhaustion";
+export { isOpenRouterWeightExceedsBudget, isStructuredExhaustionIdentity };
+import { isConcurrentRequestLimit } from "../routing/concurrent-limit";
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
@@ -230,20 +232,28 @@ export function coolComboTarget(
     preserveImmediate: true,
     preserveServerDelay: true,
   });
+  const configuredCooldownMs = typeof options?.cooldownMs === "number" && Number.isFinite(options.cooldownMs)
+    ? options.cooldownMs
+    : undefined;
   const cooldownMs = serverDelayMs
     ?? parseResetCooldownMs(options?.resetAt, now)
-    ?? options?.cooldownMs
+    ?? configuredCooldownMs
     // A spent account window or an unpaid/rejected credential does not turn over in a minute,
     // so the 60s default would re-offer a target that cannot succeed. Only the duration
     // changes; the scope and hop decisions are untouched.
     ?? (isAccountWindowExhausted(options?.message ?? "", options?.code, options?.status)
+      || isStructuredExhaustionIdentity(options?.code)
       || PROVIDER_SCOPED_FAILURE_CODES.has(normalizedFailureCode(options?.code))
+      || (options?.status === 402 && !isOpenRouterWeightExceedsBudget(402, options?.message ?? "", options?.code))
       ? MAX_COOLDOWN_MS
       : isTransientRequestRateLimit({
         status: options?.status,
         code: options?.code,
         message: options?.message,
-      }) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
+      }) || isConcurrentRequestLimit(
+        options?.status ?? 0,
+        [options?.code, options?.message].filter(Boolean).join(" "),
+      ) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
   targetCooldowns.set(cooldownMapKey(comboId, target), {
     revision: ++nextCooldownRevision,
     // Local fallbacks are capped at ten minutes; explicit server delays at one day.
@@ -292,6 +302,7 @@ export interface CommittedTerminalCooldownFacts {
   outputTokens?: number;
   outputCeiling?: number | null;
   isPaused?: boolean;
+  now?: number;
 }
 
 /**
@@ -323,9 +334,11 @@ export function coolComboTargetForCommittedTerminal(facts: CommittedTerminalCool
   const target = facts.target ?? { provider: attempt.provider, model: attempt.model };
   // A shorter committed-terminal cooldown must not shorten a longer live one — a
   // server Retry-After or reset already recorded for this target stays authoritative.
+  const now = facts.now ?? Date.now();
   const existing = targetCooldowns.get(cooldownMapKey(facts.comboId, target));
-  if (existing && existing.cooldownUntil > Date.now() + cooldownMs) return;
+  if (existing && existing.cooldownUntil > now + cooldownMs) return;
   coolComboTarget(facts.comboId, target, {
+    now,
     cooldownMs,
     status: facts.httpStatus,
     writerGeneration: facts.writerGeneration,

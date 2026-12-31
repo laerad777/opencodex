@@ -87,7 +87,9 @@ export function providerModelWireDefault(
   if (!allowedWires.has(provider.adapter)) return undefined;
   const entry = getProviderRegistryEntry(id);
   if (!entry?.modelWireDefaults || !providerMatchesRegistryTransport(id, provider)) return undefined;
-  const declared = entry.modelWireDefaults[modelId.trim().toLowerCase()];
+  const key = modelId.trim().toLowerCase();
+  if (!Object.hasOwn(entry.modelWireDefaults, key)) return undefined;
+  const declared = entry.modelWireDefaults[key];
   if (declared === undefined) return undefined;
   // A bare string applies to every inbound/auth mode; the object form may narrow either.
   if (typeof declared !== "string") {
@@ -107,7 +109,10 @@ export function providerModelResponsesUpstreamStreaming(
 ): boolean | undefined {
   const entry = getProviderRegistryEntry(id);
   if (!entry?.modelResponsesUpstreamStreaming || !providerMatchesRegistryTransport(id, provider)) return undefined;
-  return entry.modelResponsesUpstreamStreaming[modelId.trim().toLowerCase()];
+  const key = modelId.trim().toLowerCase();
+  return Object.hasOwn(entry.modelResponsesUpstreamStreaming, key)
+    ? entry.modelResponsesUpstreamStreaming[key]
+    : undefined;
 }
 
 /** Resolve a registry-only terminal-repair policy for native Responses streams. */
@@ -118,7 +123,10 @@ export function providerModelResponsesTerminalRepair(
 ): ResponsesTerminalRepairPolicy | undefined {
   const entry = getProviderRegistryEntry(id);
   if (!entry?.modelResponsesTerminalRepair || !providerMatchesRegistryTransport(id, provider)) return undefined;
-  const policy = entry.modelResponsesTerminalRepair[modelId.trim().toLowerCase()];
+  const key = modelId.trim().toLowerCase();
+  const policy = Object.hasOwn(entry.modelResponsesTerminalRepair, key)
+    ? entry.modelResponsesTerminalRepair[key]
+    : undefined;
   const graceMs = Math.floor(policy?.graceMs ?? 0);
   if (!Number.isFinite(graceMs) || graceMs <= 0) return undefined;
   return { graceMs };

@@ -129,5 +129,5 @@ export const MIN_JSON_BODY_READ_MS = 5_000;
 export function resolveJsonBodyReadTimeoutMs(configuredSec: number | undefined, options: StallTimeoutOptions = {}, configuredConnectMs?: number): number {
   return options.localUpstream
     ? resolveStallTimeoutMs(configuredSec, options)
-    : Math.max(configuredConnectMs ?? DEFAULT_CONNECT_TIMEOUT_MS, MIN_JSON_BODY_READ_MS);
+    : Math.max(providerBudget(configuredConnectMs) ?? DEFAULT_CONNECT_TIMEOUT_MS, MIN_JSON_BODY_READ_MS);
 }

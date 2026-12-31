@@ -3,7 +3,7 @@ import { readBoundedResponseBody } from "../lib/bounded-body";
 import { providerErrorTypeOf, withProviderFailureFacts } from "../lib/failure-detail";
 import { redactSecretString } from "../lib/redact";
 
-const ABSOLUTE_PATH_PATTERN = /(?:\/Users\/[^ "';,]+|\/home\/[^ "';,]+|\/root\/[^ "';,]*|[A-Za-z]:\\Users\\[^ "';,]+)/g;
+const ABSOLUTE_PATH_PATTERN = /(?:\/Users\/[^ "';,]+|\/home\/[^ "';,]+|\/root\/[^ "';,]*|[A-Za-z]:[\\/]Users[\\/][^ "';,]+)/g;
 
 export function sanitizeUpstreamErrorText(value: string): string {
   return redactSecretString(value).replace(ABSOLUTE_PATH_PATTERN, "[REDACTED_PATH]");

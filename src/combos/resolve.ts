@@ -724,7 +724,7 @@ export function pickComboTarget(
     let state = selectionState.get(comboId);
     if (!state) {
       state = { successes: 0, currentWeights: new Map(), successfulUses: new Map() };
-      selectionState.set(comboId, state);
+      if (!options.preview) selectionState.set(comboId, state);
     }
     let fewestUses = Number.POSITIVE_INFINITY;
     for (let index = 0; index < combo.targets.length; index++) {
@@ -905,14 +905,14 @@ export async function pickComboTargetWithWait(
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   },
 ): Promise<ComboPick | null> {
-  if (getCombo(config, comboId)?.quotaOnlyFallback) {
-    return options.abortSignal?.aborted ? null : pickComboTarget(config, comboId, options);
-  }
+  if (options.abortSignal?.aborted) return null;
+  if (getCombo(config, comboId)?.quotaOnlyFallback) return pickComboTarget(config, comboId, options);
   const now = options.now ?? Date.now();
   const excluded = new Set(options.exclude ?? []);
-  const customEligible = options.eligible;
+  const rawEligible = options.eligible;
+  const customEligible = rawEligible ? (target: NormalizedComboTarget) => { try { return rawEligible(target); } catch { return false; } } : undefined;
   const cooldownReprobeTargets = new Map(options.cooldownReprobeTargets);
-  if (options.allowCooldownReprobe !== false && excluded.size === 0 && !options.abortSignal?.aborted) {
+  if (options.allowCooldownReprobe !== false && excluded.size === 0) {
     reserveAllCooledTargets(config, comboId, now, cooldownReprobeTargets, customEligible);
   }
   // Milliseconds already slept inside this call. `waitForCooldownMs` is documented as a cap
