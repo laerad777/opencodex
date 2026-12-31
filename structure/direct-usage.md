@@ -34,7 +34,8 @@ indexes or the summary cache.
   warns when one does not. Unattributed `by_node` rows are shown only when the payload has zero
   payload-wide OCX / non-direct evidence (across `totals`, `by_source`, `by_provider`, `by_model`,
   `series`, and every `by_node` row including dropped OCX-only machines — including positive
-  `ocx_cost_usd` nested under object- or array-shaped `sources` / `providers` values) and the
+  `ocx_cost_usd` and explicit non-direct `source` markers nested under `sources` / `providers`,
+  while `providers` map keys are never treated as source names) and the
   machine totals reconcile; otherwise `nodes` is empty and the page says so.
 - A row's total is input, cache read, cache write and output. Thinking tokens are a subset of output. A
   stated total is used only when one of the four is missing.

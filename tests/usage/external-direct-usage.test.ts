@@ -312,6 +312,50 @@ describe("external direct usage", () => {
     expect(zeroNestedCost.reconciled.nodes).toBe(true);
     expect(zeroNestedCost.nodes.map(row => row.node)).toEqual(["matching-host"]);
     expect(zeroNestedCost.totals.totalTokens).toBe(15);
+
+    const zeroCostProviderMap = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].providers = {
+        "google-antigravity": { ...body.series[0].sources["fixture-direct"], ocx_cost_usd: 0 },
+      };
+      return body;
+    })(), window);
+    expect(zeroCostProviderMap.reconciled.nodes).toBe(true);
+    expect(zeroCostProviderMap.nodes).toHaveLength(1);
+    expect(zeroCostProviderMap.nodes.map(row => row.node)).toEqual(["matching-host"]);
+    expect(zeroCostProviderMap.ignoredSources).not.toContain("google-antigravity");
+    expect(zeroCostProviderMap.totals.totalTokens).toBe(15);
+
+    const positiveCostProviderMap = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].providers = {
+        "google-antigravity": { ...body.series[0].sources["fixture-direct"], ocx_cost_usd: 0 },
+      };
+      body.series[0].providers["google-antigravity"].ocx_cost_usd = 0.25;
+      return body;
+    })(), window);
+    expect(positiveCostProviderMap.nodes).toEqual([]);
+    expect(positiveCostProviderMap.reconciled.nodes).toBe(false);
+    expect(positiveCostProviderMap.ignoredSources).not.toContain("google-antigravity");
+    expect(positiveCostProviderMap.totals.totalTokens).toBe(15);
+
+    const zeroCostOcxSourceArray = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.by_model[0].sources = [{ source: "ocx", ocx_cost_usd: 0 }];
+      return body;
+    })(), window);
+    expect(zeroCostOcxSourceArray.nodes).toEqual([]);
+    expect(zeroCostOcxSourceArray.reconciled.nodes).toBe(false);
+    expect(zeroCostOcxSourceArray.totals.totalTokens).toBe(15);
+
+    const zeroCostOcxUnderProviders = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].providers = [{ sources: [{ source: "ocx", ocx_cost_usd: 0 }] }];
+      return body;
+    })(), window);
+    expect(zeroCostOcxUnderProviders.nodes).toEqual([]);
+    expect(zeroCostOcxUnderProviders.reconciled.nodes).toBe(false);
+    expect(zeroCostOcxUnderProviders.totals.totalTokens).toBe(15);
   });
 
   test("component and cost mismatches flip reconciliation flags", () => {

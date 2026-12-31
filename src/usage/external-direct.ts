@@ -249,75 +249,166 @@ function attributedNodeTotals(row: Row, filter: SourceFilter): ExternalDirectTot
   return row.sources.length > 0 && row.sources.every(source => filter.direct(source) !== null) ? rowTotals(row) : null;
 }
 
-function nodeHasOcxCost(row: Row): boolean {
+const MAX_NESTED_DEPTH = 4;
+
+function isPlainObject(value: unknown): value is Row {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasPositiveOcxCost(row: Row): boolean {
+  if (!Object.hasOwn(row, "ocx_cost_usd")) return false;
   const value = row.ocx_cost_usd;
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
-const OCX_COST_NEST_DEPTH = 4;
+function isDangerousKey(key: string): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
 
-/** Walk object/array nests for any finite positive `ocx_cost_usd` (negative attribution only). */
-function nestedOcxCost(value: unknown, depth: number): boolean {
-  if (depth < 0 || value === null || typeof value !== "object") return false;
+/** Recognized `*-direct` source with no `ocx` segment. */
+function isDirectSource(value: unknown): boolean {
+  if (typeof value !== "string" || value.trim() === "") return false;
+  const source = value.trim().toLowerCase();
+  return DIRECT_SOURCE_RE.test(source) && !OCX_SOURCE_RE.test(source);
+}
+
+/** Unknown non-OCX source names are listed; OCX names only mark non-direct. */
+function rememberIgnoredSource(value: unknown, ignoredSources: Set<string>): void {
+  if (typeof value !== "string" || value.trim() === "") return;
+  const source = value.trim().toLowerCase();
+  if (OCX_SOURCE_RE.test(source) || DIRECT_SOURCE_RE.test(source)) return;
+  ignoredSources.add(source);
+}
+
+/** Cost-only walk under non-`sources`/`providers` keys (negative attribution). */
+function nestedPositiveOcxCost(value: unknown, remaining: number): boolean {
+  if (remaining < 0 || value === null || typeof value !== "object") return false;
   if (Array.isArray(value)) {
-    for (const entry of value) {
-      if (nestedOcxCost(entry, depth - 1)) return true;
-    }
+    for (const entry of value) if (nestedPositiveOcxCost(entry, remaining - 1)) return true;
     return false;
   }
   const row = value as Row;
-  if (Object.prototype.hasOwnProperty.call(row, "ocx_cost_usd") && nodeHasOcxCost(row)) return true;
+  if (hasPositiveOcxCost(row)) return true;
   for (const [key, entry] of Object.entries(row)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    if (nestedOcxCost(entry, depth - 1)) return true;
+    if (isDangerousKey(key)) continue;
+    if (nestedPositiveOcxCost(entry, remaining - 1)) return true;
   }
   return false;
 }
 
-/** True when a source field or list cannot be treated as direct-only. */
-function marksNonDirectSource(value: unknown, filter: SourceFilter): boolean {
+function markNonDirectSourceName(value: unknown, ignoredSources: Set<string>): boolean {
+  if (isDirectSource(value)) return false;
+  rememberIgnoredSource(value, ignoredSources);
+  return true;
+}
+
+function rowSurfaceNonDirect(row: Row, ignoredSources: Set<string>): boolean {
+  let found = hasPositiveOcxCost(row);
+  if (typeof row.source === "string" && markNonDirectSourceName(row.source, ignoredSources)) found = true;
+  return found;
+}
+
+/**
+ * Row-level non-direct evidence: positive `ocx_cost_usd`, explicit non-direct `source`,
+ * then nested `sources` / `providers` (depth-capped). Cost under other keys uses a separate walk.
+ */
+function inspectNestedRow(row: Row, ignoredSources: Set<string>, depth: number): boolean {
+  let found = rowSurfaceNonDirect(row, ignoredSources);
+  const next = Math.min(depth + 1, MAX_NESTED_DEPTH);
+  if (row.sources !== undefined && inspectSourceCollection(row.sources, ignoredSources, next)) found = true;
+  if (row.providers !== undefined && inspectProviderCollection(row.providers, ignoredSources, next)) found = true;
+  if (nestedPositiveOcxCost(row, MAX_NESTED_DEPTH)) found = true;
+  return found;
+}
+
+/** `sources` keys and string items are source names. */
+function inspectSourceCollection(value: unknown, ignoredSources: Set<string>, depth: number): boolean {
   if (value === undefined || value === null) return false;
+  if (typeof value === "string") return markNonDirectSourceName(value, ignoredSources);
+  const atCap = depth >= MAX_NESTED_DEPTH;
   if (Array.isArray(value)) {
+    let found = false;
     for (const entry of value) {
-      if (typeof entry === "object" && entry !== null) {
-        if (nestedOcxCost(entry, OCX_COST_NEST_DEPTH)) return true;
-        continue;
+      if (typeof entry === "string") {
+        if (markNonDirectSourceName(entry, ignoredSources)) found = true;
+      } else if (isPlainObject(entry)) {
+        if (atCap) {
+          if (rowSurfaceNonDirect(entry, ignoredSources)) found = true;
+        } else if (inspectNestedRow(entry, ignoredSources, depth + 1)) {
+          found = true;
+        }
+      } else if (entry !== undefined && entry !== null) {
+        found = true;
       }
-      if (filter.direct(entry) === null) return true;
     }
-    return false;
+    return found;
   }
-  if (typeof value === "object") {
-    for (const [key, entry] of Object.entries(value as Row)) {
-      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-      if (nestedOcxCost(entry, OCX_COST_NEST_DEPTH)) return true;
-      if (filter.direct(key) === null) return true;
+  if (isPlainObject(value)) {
+    let found = false;
+    for (const [key, entry] of Object.entries(value)) {
+      if (isDangerousKey(key)) continue;
+      if (markNonDirectSourceName(key, ignoredSources)) found = true;
+      if (!isPlainObject(entry)) continue;
+      if (atCap) {
+        if (rowSurfaceNonDirect(entry, ignoredSources)) found = true;
+      } else if (inspectNestedRow(entry, ignoredSources, depth + 1)) {
+        found = true;
+      }
     }
-    return false;
+    return found;
   }
-  return filter.direct(value) === null;
+  return true;
+}
+
+/** `providers` keys are provider names — never source names. */
+function inspectProviderCollection(value: unknown, ignoredSources: Set<string>, depth: number): boolean {
+  if (value === undefined || value === null) return false;
+  const atCap = depth >= MAX_NESTED_DEPTH;
+  if (Array.isArray(value)) {
+    let found = false;
+    for (const entry of value) {
+      if (!isPlainObject(entry)) continue;
+      if (atCap) {
+        if (rowSurfaceNonDirect(entry, ignoredSources) || nestedPositiveOcxCost(entry, 0)) found = true;
+      } else if (inspectNestedRow(entry, ignoredSources, depth + 1)) {
+        found = true;
+      }
+    }
+    return found;
+  }
+  if (isPlainObject(value)) {
+    let found = false;
+    for (const [key, entry] of Object.entries(value)) {
+      if (isDangerousKey(key) || !isPlainObject(entry)) continue;
+      if (atCap) {
+        if (rowSurfaceNonDirect(entry, ignoredSources) || nestedPositiveOcxCost(entry, 0)) found = true;
+      } else if (inspectNestedRow(entry, ignoredSources, depth + 1)) {
+        found = true;
+      }
+    }
+    return found;
+  }
+  return false;
 }
 
 function rowHasNonDirectEvidence(row: Row, filter: SourceFilter): boolean {
-  return isOcxNode(row.node)
-    || nodeHasOcxCost(row)
-    || marksNonDirectSource(row.source, filter)
-    || marksNonDirectSource(row.sources, filter)
-    || marksNonDirectSource(row.providers, filter)
-    || nestedOcxCost(row.source, OCX_COST_NEST_DEPTH)
-    || nestedOcxCost(row.sources, OCX_COST_NEST_DEPTH)
-    || nestedOcxCost(row.providers, OCX_COST_NEST_DEPTH);
+  if (isOcxNode(row.node) || inspectNestedRow(row, filter.ignored, 0)) {
+    filter.sawNonDirect = true;
+    return true;
+  }
+  return false;
 }
 
 /**
  * Payload-wide OCX / non-direct evidence that forbids admitting unattributed machines.
- * Scans totals, by_source, by_provider, by_model, series, and every by_node row (including
- * OCX-only rows that never enter Direct counts). Nested `sources` / `providers` values are
- * inspected for positive `ocx_cost_usd` even when their keys look direct.
+ * Nested `sources` classify source names; nested `providers` never do. Both still surface
+ * positive `ocx_cost_usd` and explicit non-direct `source` (including zero-cost `source: "ocx"`).
  */
 function payloadHasNonDirectEvidence(body: Row, nodes: Row[], filter: SourceFilter): boolean {
-  if (nodeHasOcxCost(record(body.totals ?? {}, "totals"))) return true;
-  if (nestedOcxCost(body.totals, OCX_COST_NEST_DEPTH)) return true;
+  if (isPlainObject(body.totals) && inspectNestedRow(body.totals, filter.ignored, 0)) {
+    filter.sawNonDirect = true;
+    return true;
+  }
   for (const table of [
     rows(body.by_source, "by_source"),
     rows(body.by_provider, "by_provider"),
@@ -360,7 +451,7 @@ function readNodes(
       continue;
     }
     sawUnattributed = true;
-    if (!allowUnattributed || nodeHasOcxCost(row)) {
+    if (!allowUnattributed || hasPositiveOcxCost(row)) {
       return { nodes: [], reconciled: false };
     }
     kept.push({ node, status: optionalText(row.status), lastSeenAt: instant(row.last_seen_at), ...rowTotals(row) });
