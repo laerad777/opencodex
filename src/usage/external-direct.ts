@@ -254,17 +254,43 @@ function nodeHasOcxCost(row: Row): boolean {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+const OCX_COST_NEST_DEPTH = 4;
+
+/** Walk object/array nests for any finite positive `ocx_cost_usd` (negative attribution only). */
+function nestedOcxCost(value: unknown, depth: number): boolean {
+  if (depth < 0 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (nestedOcxCost(entry, depth - 1)) return true;
+    }
+    return false;
+  }
+  const row = value as Row;
+  if (Object.prototype.hasOwnProperty.call(row, "ocx_cost_usd") && nodeHasOcxCost(row)) return true;
+  for (const [key, entry] of Object.entries(row)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (nestedOcxCost(entry, depth - 1)) return true;
+  }
+  return false;
+}
+
 /** True when a source field or list cannot be treated as direct-only. */
 function marksNonDirectSource(value: unknown, filter: SourceFilter): boolean {
   if (value === undefined || value === null) return false;
   if (Array.isArray(value)) {
     for (const entry of value) {
+      if (typeof entry === "object" && entry !== null) {
+        if (nestedOcxCost(entry, OCX_COST_NEST_DEPTH)) return true;
+        continue;
+      }
       if (filter.direct(entry) === null) return true;
     }
     return false;
   }
   if (typeof value === "object") {
-    for (const key of Object.keys(value as Row)) {
+    for (const [key, entry] of Object.entries(value as Row)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      if (nestedOcxCost(entry, OCX_COST_NEST_DEPTH)) return true;
       if (filter.direct(key) === null) return true;
     }
     return false;
@@ -276,16 +302,22 @@ function rowHasNonDirectEvidence(row: Row, filter: SourceFilter): boolean {
   return isOcxNode(row.node)
     || nodeHasOcxCost(row)
     || marksNonDirectSource(row.source, filter)
-    || marksNonDirectSource(row.sources, filter);
+    || marksNonDirectSource(row.sources, filter)
+    || marksNonDirectSource(row.providers, filter)
+    || nestedOcxCost(row.source, OCX_COST_NEST_DEPTH)
+    || nestedOcxCost(row.sources, OCX_COST_NEST_DEPTH)
+    || nestedOcxCost(row.providers, OCX_COST_NEST_DEPTH);
 }
 
 /**
  * Payload-wide OCX / non-direct evidence that forbids admitting unattributed machines.
  * Scans totals, by_source, by_provider, by_model, series, and every by_node row (including
- * OCX-only rows that never enter Direct counts).
+ * OCX-only rows that never enter Direct counts). Nested `sources` / `providers` values are
+ * inspected for positive `ocx_cost_usd` even when their keys look direct.
  */
 function payloadHasNonDirectEvidence(body: Row, nodes: Row[], filter: SourceFilter): boolean {
   if (nodeHasOcxCost(record(body.totals ?? {}, "totals"))) return true;
+  if (nestedOcxCost(body.totals, OCX_COST_NEST_DEPTH)) return true;
   for (const table of [
     rows(body.by_source, "by_source"),
     rows(body.by_provider, "by_provider"),
@@ -347,8 +379,9 @@ function reportedWindow(meta: Row, requested: ExternalDirectWindow): ExternalDir
 }
 
 /**
- * Rebuild direct usage from an aggregator summary. The aggregator's own `totals` include OCX
- * traffic, so they are never read: every number comes from a row attributed to a direct source.
+ * Rebuild direct usage from an aggregator summary. Aggregator `totals` are never used to compute
+ * Direct totals (`totals.ocx_cost_usd` is negative attribution evidence only); every Direct number
+ * comes from a row attributed to a direct source.
  */
 export function normalizeExternalDirectUsage(payload: unknown, requested: ExternalDirectWindow): ExternalDirectReport {
   const body = record(payload, "payload");

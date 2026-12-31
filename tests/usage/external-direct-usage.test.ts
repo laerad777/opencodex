@@ -243,6 +243,76 @@ describe("external direct usage", () => {
     expect(nodeSourceOnly.reconciled.nodes).toBe(false);
     expect(nodeSourceOnly.totals.totalTokens).toBe(15);
   });
+  test("nested sources/providers ocx_cost_usd marks payload-wide non-direct evidence", () => {
+    const directOnly = {
+      requests: 1, input_tokens: 15, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+      thinking_tokens: 0, total_tokens: 15, ocx_cost_usd: 0, direct_ref_cost_usd: 0,
+    };
+    const machine = { node: "matching-host", status: "active", last_seen_at: "2026-12-31T01:02:03Z", ...directOnly };
+    const base = () => ({
+      totals: { ...directOnly, ocx_cost_usd: 0 },
+      series: [{ period: "2026-12-30", ...directOnly, sources: { "fixture-direct": { ...directOnly } } }],
+      by_source: [{ source: "fixture-direct", ...directOnly }],
+      by_node: [machine],
+      by_provider: [],
+      by_model: [{ source: "fixture-direct", provider: "google", model: "gemini", cost_basis: "reference", ...directOnly }],
+      meta: { generated_at: "2026-12-31T01:05:00Z", ...window, granularity: "day" },
+    });
+
+    const nestedSourceCost = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].sources["fixture-direct"].ocx_cost_usd = 0.25;
+      return body;
+    })(), window);
+    expect(nestedSourceCost.nodes).toEqual([]);
+    expect(nestedSourceCost.reconciled.nodes).toBe(false);
+    expect(nestedSourceCost.totals.totalTokens).toBe(15);
+
+    const nestedProviderCost = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].providers = { "google-antigravity": { ...directOnly, ocx_cost_usd: 0.25 } };
+      return body;
+    })(), window);
+    expect(nestedProviderCost.nodes).toEqual([]);
+    expect(nestedProviderCost.reconciled.nodes).toBe(false);
+    expect(nestedProviderCost.totals.totalTokens).toBe(15);
+
+    const nodeNestedCost = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.by_node = [
+        {
+          node: "home-nested", status: "active", last_seen_at: "2026-12-31T01:02:03Z", ...directOnly,
+          sources: { "agy-direct": { ...directOnly, ocx_cost_usd: 0.25 } },
+        },
+        machine,
+      ];
+      return body;
+    })(), window);
+    expect(nodeNestedCost.nodes).toEqual([]);
+    expect(nodeNestedCost.reconciled.nodes).toBe(false);
+
+    const deepArrayCost = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].providers = [
+        {
+          name: "google-antigravity",
+          sources: [{ nested: { deeper: { ocx_cost_usd: 0.25 } } }],
+        },
+      ];
+      return body;
+    })(), window);
+    expect(deepArrayCost.nodes).toEqual([]);
+    expect(deepArrayCost.reconciled.nodes).toBe(false);
+
+    const zeroNestedCost = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.series[0].sources["fixture-direct"].ocx_cost_usd = 0;
+      return body;
+    })(), window);
+    expect(zeroNestedCost.reconciled.nodes).toBe(true);
+    expect(zeroNestedCost.nodes.map(row => row.node)).toEqual(["matching-host"]);
+    expect(zeroNestedCost.totals.totalTokens).toBe(15);
+  });
 
   test("component and cost mismatches flip reconciliation flags", () => {
     const costOnly = normalizeExternalDirectUsage(patched(body => {

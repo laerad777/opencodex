@@ -40397,6 +40397,7 @@
 1	every upstream failure degrades to a reason without following redirects
 1	malformed numbers, shapes and windows are rejected
 1	money and count overflows reject the payload
+1	nested sources/providers ocx_cost_usd marks payload-wide non-direct evidence
 1	payload-wide OCX evidence omits matching unattributed machines
 1	pinned HTTPS bodies over 8 MiB are too_large
 1	renamed-host unattributed OCX poison is omitted from Direct machines

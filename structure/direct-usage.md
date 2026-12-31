@@ -25,16 +25,17 @@ indexes or the summary cache.
 
 `src/usage/external-direct.ts` rebuilds every number from attributed rows:
 
-- The aggregator's own totals include OCX traffic and are never read. A payload with no per-source rows
-  is rejected.
+- Aggregator `totals` are never used to compute Direct totals (`totals.ocx_cost_usd` is inspected
+  strictly as negative attribution evidence). A payload with no per-source rows is rejected.
 - A row counts only when its source name ends in `-direct` and has no `ocx` segment, and its node is not
   `oracle-ocx`. Other source names are listed in `ignoredSources`.
 - Totals come from `by_source`, then `by_model`, then `series`. `reconciled` compares every displayed
   count field and `direct_ref_cost_usd` between those breakdowns and the source totals, and the page
   warns when one does not. Unattributed `by_node` rows are shown only when the payload has zero
   payload-wide OCX / non-direct evidence (across `totals`, `by_source`, `by_provider`, `by_model`,
-  `series`, and every `by_node` row including dropped OCX-only machines) and the machine totals
-  reconcile; otherwise `nodes` is empty and the page says so.
+  `series`, and every `by_node` row including dropped OCX-only machines — including positive
+  `ocx_cost_usd` nested under object- or array-shaped `sources` / `providers` values) and the
+  machine totals reconcile; otherwise `nodes` is empty and the page says so.
 - A row's total is input, cache read, cache write and output. Thinking tokens are a subset of output. A
   stated total is used only when one of the four is missing.
 - A negative, fractional, non-finite or unsafe count rejects the whole payload.
