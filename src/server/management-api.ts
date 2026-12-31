@@ -492,7 +492,7 @@ async function routeManagementRequest(
     ??     (await handleLabRoutesOnDemand(ctx))
       ?? (await handleTelemetryRoutesOnDemand(ctx))
       ?? (await handleFeatureSafetyRoutesOnDemand(ctx))
-      ?? (await routes.handleUsageTimelineRoutes(ctx))
+      ?? (await routes.handleUsageReadRoutes(ctx))
       ?? (await routes.handleCompanionRoutes(ctx))
       ?? (await routes.handleSidebarRoutes(ctx));
   } catch (error) {

@@ -26,6 +26,7 @@ import { accountsV2Copy } from "./v2-pages/accounts-copy";
 import { accountQuotaHistoryCopy } from "./v2-pages/account-quota-history-copy";
 import { subagentsV2Copy } from "./v2-pages/subagents-copy";
 import { usageV2Copy } from "./v2-pages/usage-copy";
+import { usageDirectCopy } from "./v2-pages/usage-direct-copy";
 import { logsV2Copy } from "./v2-pages/logs-copy";
 import { connectV2Copy } from "./v2-pages/connect-copy";
 import { startupV2Copy } from "./v2-pages/startup-copy";
@@ -87,6 +88,7 @@ export const zhTW: Record<TKey, string> = {
   ...accountQuotaHistoryCopy("zh-TW"),
   ...subagentsV2Copy("zh-TW"),
   ...usageV2Copy("zh-TW"),
+  ...usageDirectCopy("zh-TW"),
   ...logsV2Copy("zh-TW"),
   ...connectV2Copy("zh-TW"),
   ...startupV2Copy("zh-TW"),

@@ -233,11 +233,11 @@ export function throughputTitle(row: { throughputTokensPerSec?: number; throughp
     : t("usage.throughput.unmeasured");
 }
 
-function isoDate(day: Date): string {
+export function isoDate(day: Date): string {
   return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
 }
 
-export function lastDays(days: UsageDay[], count: number): UsageDay[] {
+function lastDays(days: UsageDay[], count: number): UsageDay[] {
   const byDate = new Map(days.map(d => [d.date, d]));
   const out: UsageDay[] = [];
   const cursor = new Date();
@@ -258,6 +258,12 @@ export function lastDays(days: UsageDay[], count: number): UsageDay[] {
     cursor.setDate(cursor.getDate() + 1);
   }
   return out;
+}
+
+/** Presets get a stable zero-filled axis; other windows are exactly the dates the report returned. */
+export function reportBars(days: UsageDay[], range: Range, customWindow: boolean): UsageDay[] {
+  if (customWindow || range === "all") return days.toSorted((a, b) => a.date.localeCompare(b.date));
+  return lastDays(days, range === "7d" ? 7 : 30);
 }
 
 export function formatCalendarDate(date: string, locale: Locale): string {

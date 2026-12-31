@@ -52,7 +52,7 @@ function UsageListPrice({ row, locale, t }: { row: UsageCostRow; locale: Locale;
 }
 
 /** Share of the window's tokens: a bar and the number, so the bar is never the only signal. */
-function ShareBar({ ratio }: { ratio: number }) {
+export function ShareBar({ ratio }: { ratio: number }) {
   const clamped = Math.max(0, Math.min(1, ratio));
   return (
     <div className="flex items-center gap-2.5">
@@ -65,7 +65,7 @@ function ShareBar({ ratio }: { ratio: number }) {
 }
 
 /** One report section: a titled card that is also the anchor the page links to. */
-function UsageWorkspaceSection({
+export function UsageWorkspaceSection({
   title,
   titleId,
   meta,

@@ -150,7 +150,7 @@ test("an aborted Usage fetch must not clear loading while its replacement is in 
   const gates: Gate[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (!url.includes("/api/usage")) return new Response(null, { status: 404 });
+    if (new URL(url).pathname !== "/api/usage") return new Response(null, { status: 404 });
     const body = await new Promise<unknown>(resolve => { gates.push({ resolve }); });
     return Response.json(body);
   }) as typeof fetch;

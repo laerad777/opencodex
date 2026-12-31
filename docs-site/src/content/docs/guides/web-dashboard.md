@@ -313,6 +313,36 @@ separately from **Unknown** and **Other**. Selecting one app hides this breakdow
 that does not supply the breakdown shows it as unavailable; an empty breakdown means no app
 usage in the report.
 
+### Usage recorded outside OpenCodex
+
+Some CLIs talk to their provider directly, so the proxy never sees their requests. If you run an
+aggregator that collects that usage, set its address in the proxy's environment and restart the
+proxy:
+
+```bash
+OPENCODEX_EXTERNAL_USAGE_URL=http://127.0.0.1:10180
+```
+
+The variable is unset by default, and the Usage page then looks the same as before. With it set, the
+report offers three scopes:
+
+- **All** adds direct usage to the proxy's own usage. The OCX cost and the direct reference cost stay
+  separate.
+- **OCX** is the regular report from the proxy's own history. The page opens on it.
+- **Direct (non-OCX)** shows only usage recorded outside the proxy, by day, source, machine and model.
+
+**All** and **Direct** ignore the app, device and classifier filters, because direct usage does not
+record them. Direct usage is counted in whole UTC days, while OCX days follow the proxy's local time,
+so the first and last day of a range can cover different hours.
+
+The proxy reads `GET <address>/api/v1/summary` and drops every row the aggregator attributes to OCX
+before adding anything up. It accepts sources whose name ends in `-direct` and lists other names as
+left out. It writes nothing to the usage history. If the aggregator does not answer within two
+seconds, the OCX report stays available with a notice.
+
+The address must use `https://`, or `http://` on `127.0.0.1`, `localhost` or `[::1]`. An address with
+credentials, a query or a fragment is refused, and redirects are not followed.
+
 ### Inspecting sessions and subagents
 
 Open **Usage & Logs → Sessions** to inspect prompts, responses, tool calls and cache estimates.

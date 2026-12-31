@@ -26,6 +26,7 @@ import { accountsV2Copy } from "./v2-pages/accounts-copy";
 import { accountQuotaHistoryCopy } from "./v2-pages/account-quota-history-copy";
 import { subagentsV2Copy } from "./v2-pages/subagents-copy";
 import { usageV2Copy } from "./v2-pages/usage-copy";
+import { usageDirectCopy } from "./v2-pages/usage-direct-copy";
 import { logsV2Copy } from "./v2-pages/logs-copy";
 import { connectV2Copy } from "./v2-pages/connect-copy";
 import { startupV2Copy } from "./v2-pages/startup-copy";
@@ -91,6 +92,7 @@ export const en = {
   ...accountQuotaHistoryCopy("en"),
   ...subagentsV2Copy("en"),
   ...usageV2Copy("en"),
+  ...usageDirectCopy("en"),
   ...logsV2Copy("en"),
   ...connectV2Copy("en"),
   ...startupV2Copy("en"),

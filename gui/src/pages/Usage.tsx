@@ -12,7 +12,7 @@ import { sectionAnchorId } from "../section-anchors";
 import { parseUsageTimeRange, type UsageRangeError, type UsageTimeWindow } from "../usage-time-range";
 import { Button } from "@/components/ui-v2/button";
 import {
-  buildHeatmap, lastDays,
+  buildHeatmap, reportBars,
   type Range, type UsageDay, type UsageModel, type UsageProvider, type UsageResponse,
 } from "../components/v2-usage/usage-model";
 import { UsageSummaryCards } from "../components/v2-usage/usage-metrics";
@@ -24,10 +24,13 @@ import {
 import UsageCompanionView from "./usage-companion-view";
 import { readUsageTab, selectUsageTab, usageTabKeyDown } from "./usage-tab-keydown";
 
+import { directUsageWindow } from "../components/v2-usage/usage-direct";
+import { DirectUsageBody, DirectUsageUnavailable, UsageOriginControl } from "../components/v2-usage/usage-direct-view";
+import { useUsageOrigin } from "../components/v2-usage/use-direct-usage";
 import { useUsageSession } from "../components/v2-usage/use-usage-session";
 import { useUsageReport, UsageAccessDeniedError, UsageWindowMismatchError } from "../components/v2-usage/use-usage-report";
 import { UsageSourcePicker } from "../components/v2-usage/usage-source-picker";
-import type { SourceClient, SourceDevice, SourceFilter } from "../components/v2-usage/usage-source";
+import type { SourceClient, SourceDevice } from "../components/v2-usage/usage-source";
 import type { SharedTransport, UsageTopology } from "../api-targets";
 
 /** Empty report: say so plainly, and when a filter is narrowing it, say that too. */
@@ -109,6 +112,53 @@ function UsageWorkspaceBody({
   );
 }
 
+function UsageLoadFailed({ error, connected, onRetry, t }: { error: unknown; connected: boolean; onRetry: () => void; t: TFn }) {
+  return (
+    <div className="ui-v2 flex flex-col items-center gap-3 rounded-[12px] bg-surface px-6 py-12 text-center ring-1 ring-line" role="alert">
+      <span className="grid size-10 place-items-center rounded-control bg-danger-soft text-danger [&_svg]:size-5" aria-hidden="true"><IconAlert /></span>
+      <p className="m-0 max-w-[56ch] text-[14px] text-fg">
+        {error instanceof UsageWindowMismatchError
+          ? `${t("usage.loadError")} ${t("dash.codexRestartMalformed")}`
+          : error instanceof UsageReadFailedError || error instanceof UsageAccessDeniedError ? t("usage.loadError")
+          : connected ? t("usage.hubOffline") : error instanceof Error ? `${t("usage.loadError")} ${error.message}` : t("usage.loadError")}
+      </p>
+      <Button variant="outline" size="sm" onClick={onRetry}>{t("common.retry")}</Button>
+    </div>
+  );
+}
+
+function UsageClientNotices({ client, data, t }: { client: SourceClient; data: UsageResponse | null; t: TFn }) {
+  return (
+    <>
+      {(client === "grok" || client === "aside" || client === "other") && <p className="text-fg-muted text-[13px]" role="status">{t("usageV2.clientUnverified")}</p>}
+      {client === "codex" && typeof data?.legacyUnclassifiedRequests === "number" && <p className="text-fg-muted text-[13px]" role="status">{t("usageV2.legacy", { count: data.legacyUnclassifiedRequests })}</p>}
+    </>
+  );
+}
+
+function UsageHistoryNotice({ data, t }: { data: UsageResponse; t: TFn }) {
+  // An older proxy omits the bounds, and a hand-edited row can carry a timestamp outside
+  // Date's range. Either way the generic string is the honest fallback.
+  const start = renderableInstant(data.snapshotWindowStart);
+  const end = renderableInstant(data.snapshotWindowEnd);
+  return (
+    <Notice tone="warn">
+      {start !== null && end !== null ? t("usage.historyTruncatedWindow", { start, end }) : t("usage.historyTruncated")}
+    </Notice>
+  );
+}
+
+function matchingModels(models: UsageModel[], query: string): UsageModel[] {
+  const q = query.trim().toLowerCase();
+  const sorted = models.toSorted((a, b) => b.totalTokens - a.totalTokens);
+  if (!q) return sorted.slice(0, 100);
+  return sorted.filter(m =>
+    m.model.toLowerCase().includes(q) ||
+    m.provider.toLowerCase().includes(q) ||
+    (m.resolvedModel ?? "").toLowerCase().includes(q),
+  ).slice(0, 100);
+}
+
 type UsageScope = "machine" | "hub";
 
 export default function Usage({ apiBase, connected = false, apiKeyId, topology = connected ? "unknown" : "home", transport = "same-origin" }: { apiBase: string; connected?: boolean; apiKeyId?: string; topology?: UsageTopology; transport?: SharedTransport }) {
@@ -126,7 +176,6 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
     setPreviousTransport(transport);
     if (transport === "relay") setClassifierStage(undefined);
   }
-  const effectiveStage = transport === "relay" ? undefined : classifierStage;
   const [client, setClient] = useState<SourceClient>("all");
   const [device, setDevice] = useState<SourceDevice>({ kind: "all" });
   const [scope, setScope] = useState<UsageScope>("machine");
@@ -159,31 +208,20 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
 
   const restricted = connected && (scope === "machine" || topology === "link" || topology === "unknown");
   const effectiveDevice: SourceDevice | null = restricted ? (apiKeyId?.trim() && apiKeyId === apiKeyId.trim() ? { kind: "key", id: apiKeyId } : null) : device;
-  const filter: SourceFilter | null = effectiveDevice ? { client, device: effectiveDevice } : null;
   const session = useUsageSession();
+  const { origin, setOrigin, direct, filter, classifierStage: effectiveStage } = useUsageOrigin(
+    apiBase, directUsageWindow(range, customWindow), session, tab === "report" && !restricted && transport !== "relay",
+    { filter: effectiveDevice ? { client, device: effectiveDevice } : null, classifierStage: transport === "relay" ? undefined : classifierStage },
+  );
   const resource = useUsageReport(apiBase, range, filter, session, since, until, effectiveStage);
   const { state } = resource;
   const data = resource.data ?? null;
 
-  // The chart, the sparklines and the active-day count all read one series. Presets get a
-  // stable zero-filled axis; a custom interval is exactly the civil dates the proxy returned.
-  const bars = useMemo(() => {
-    const days = data?.days ?? [];
-    if (customWindow || range === "all") return days.toSorted((a, b) => a.date.localeCompare(b.date));
-    return lastDays(days, range === "7d" ? 7 : 30);
-  }, [data?.days, customWindow, range]);
-  const activeDays = useMemo(() => (data?.days ?? []).filter(d => d.requests > 0).length, [data?.days]);
-  const filteredModels = useMemo(() => {
-    const q = modelQuery.trim().toLowerCase();
-    const models = data?.models ?? [];
-    const sorted = models.toSorted((a, b) => b.totalTokens - a.totalTokens);
-    if (!q) return sorted.slice(0, 100);
-    return sorted.filter(m =>
-      m.model.toLowerCase().includes(q) ||
-      m.provider.toLowerCase().includes(q) ||
-      (m.resolvedModel ?? "").toLowerCase().includes(q),
-    ).slice(0, 100);
-  }, [data?.models, modelQuery]);
+  const days = data?.days;
+  // The chart, the sparklines and the active-day count all read one series.
+  const bars = useMemo(() => reportBars(days ?? [], range, customWindow !== null), [days, customWindow, range]);
+  const activeDays = useMemo(() => (days ?? []).filter(d => d.requests > 0).length, [days]);
+  const filteredModels = useMemo(() => matchingModels(data?.models ?? [], modelQuery), [data?.models, modelQuery]);
 
   const sortedProviders = useMemo(() =>
     (data?.providers ?? []).toSorted((a, b) => b.totalTokens - a.totalTokens),
@@ -220,10 +258,11 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
       */}
       <section className="usage-range flex flex-col gap-3">
         <UsageToolbarRow>
-          <UsageSourcePicker apiBase={apiBase} filter={filter} onClient={setClient} onDevice={setDevice}
-            session={session} deviceLocked={restricted} facetsAllowed={topology === "home" || topology === "hub"} homeScope={connected} t={t} locale={locale} />
+          {direct.offered && <UsageOriginControl origin={origin} onOrigin={setOrigin} t={t} />}
+          {origin === "ocx" && <UsageSourcePicker apiBase={apiBase} filter={filter} onClient={setClient} onDevice={setDevice}
+            session={session} deviceLocked={restricted} facetsAllowed={topology === "home" || topology === "hub"} homeScope={connected} t={t} locale={locale} />}
           <UsageFilters range={customWindow ? null : range} onRange={selectRange} t={t} />
-          {transport !== "relay" && <Select size="sm" value={classifierStage ?? ""} label={t("logs.filter.classifier.label")}
+          {transport !== "relay" && origin === "ocx" && <Select size="sm" value={classifierStage ?? ""} label={t("logs.filter.classifier.label")}
             onChange={value => setClassifierStage(value ? value as ClassifierStageFilter : undefined)}
             options={[
               { value: "", label: t("logs.filter.classifier.traffic") },
@@ -260,19 +299,12 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
         )}
       </section>
 
-      {state.showSkeleton && !data ? (
+      {origin === "direct" ? (
+        <DirectUsageBody direct={direct} ocx={null} range={range} customWindow={customWindow !== null} locale={locale} t={t} />
+      ) : state.showSkeleton && !data ? (
         <DataSurfaceSkeleton label={t("usage.loading")} rows={6} className="usage-v2-skeleton" />
       ) : state.kind === "failed-cold" ? (
-        <div className="ui-v2 flex flex-col items-center gap-3 rounded-[12px] bg-surface px-6 py-12 text-center ring-1 ring-line" role="alert">
-          <span className="grid size-10 place-items-center rounded-control bg-danger-soft text-danger [&_svg]:size-5" aria-hidden="true"><IconAlert /></span>
-          <p className="m-0 max-w-[56ch] text-[14px] text-fg">
-            {state.error instanceof UsageWindowMismatchError
-              ? `${t("usage.loadError")} ${t("dash.codexRestartMalformed")}`
-              : state.error instanceof UsageReadFailedError || state.error instanceof UsageAccessDeniedError ? t("usage.loadError")
-              : connected ? t("usage.hubOffline") : state.error instanceof Error ? `${t("usage.loadError")} ${state.error.message}` : t("usage.loadError")}
-          </p>
-          <Button variant="outline" size="sm" onClick={() => resource.refresh()}>{t("common.retry")}</Button>
-        </div>
+        <UsageLoadFailed error={state.error} connected={connected} onRetry={() => resource.refresh()} t={t} />
       ) : (
         <>
           {state.showError && (
@@ -281,37 +313,28 @@ export default function Usage({ apiBase, connected = false, apiKeyId, topology =
             </Notice>
           )}
           <UsageIncompleteNotice data={data} />
-          {(client === "grok" || client === "aside" || client === "other") && <p className="text-fg-muted text-[13px]" role="status">{t("usageV2.clientUnverified")}</p>}
-          {client === "codex" && typeof data?.legacyUnclassifiedRequests === "number" && <p className="text-fg-muted text-[13px]" role="status">{t("usageV2.legacy", { count: data.legacyUnclassifiedRequests })}</p>}
-          {data?.historyTruncated && (
-            <Notice tone="warn">
-              {(() => {
-                // Both bounds must be renderable before the detailed wording is used: an older
-                // proxy omits the fields entirely, and a hand-edited row can carry a timestamp
-                // outside Date's range. Either way the generic string is the honest fallback.
-                const start = renderableInstant(data.snapshotWindowStart);
-                const end = renderableInstant(data.snapshotWindowEnd);
-                return start !== null && end !== null
-                  ? t("usage.historyTruncatedWindow", { start, end })
-                  : t("usage.historyTruncated");
-              })()}
-            </Notice>
+          {direct.unavailable && <DirectUsageUnavailable native direct={direct} t={t} />}
+          {origin === "ocx" && <UsageClientNotices client={client} data={data} t={t} />}
+          {data?.historyTruncated && <UsageHistoryNotice data={data} t={t} />}
+          {origin === "all" && data && !direct.unavailable ? (
+            <DirectUsageBody direct={direct} ocx={data} range={range} customWindow={customWindow !== null} locale={locale} t={t} />
+          ) : (
+            <UsageWorkspaceBody
+              data={data}
+              range={range}
+              customWindow={customWindow !== null}
+              bars={bars}
+              activeDays={activeDays}
+              filteredModels={filteredModels}
+              modelQuery={modelQuery}
+              onModelQuery={setModelQuery}
+              sortedProviders={sortedProviders}
+              allApps={filter?.client === "all"}
+              filtered={effectiveStage !== undefined || filter?.client !== "all" || filter.device.kind !== "all" || range !== "all" || customWindow !== null}
+              locale={locale}
+              t={t}
+            />
           )}
-          <UsageWorkspaceBody
-            data={data}
-            range={range}
-            customWindow={customWindow !== null}
-            bars={bars}
-            activeDays={activeDays}
-            filteredModels={filteredModels}
-            modelQuery={modelQuery}
-            onModelQuery={setModelQuery}
-            sortedProviders={sortedProviders}
-            allApps={client === "all"}
-            filtered={effectiveStage !== undefined || client !== "all" || effectiveDevice?.kind !== "all" || range !== "all" || customWindow !== null}
-            locale={locale}
-            t={t}
-          />
         </>
       )}
       </div>}

@@ -7,7 +7,7 @@ import { SegmentedControl } from "@/components/ui-v2/segmented-control";
 import { cn } from "@/lib/utils";
 import {
   formatOptionalTokens, tokenTotalOrUnknown, chartTipPosition, dayDetail, dayModelDisplayTokens, dayModelTokenCoverage, formatCalendarDate, niceCeiling,
-  type Heatmap, type HeatmapCell, type UsageDay,
+  type Heatmap, type HeatmapCell, type UsageDay, type UsageSummaryTotals,
 } from "./usage-model";
 
 type ActivityView = "bars" | "calendar";
@@ -318,7 +318,7 @@ export function UsageHeatmapPanel({
   defaultView: ActivityView;
   heatmap: Heatmap;
   bars: UsageDay[];
-  summary: import("./usage-model").UsageSummaryTotals;
+  summary: Pick<UsageSummaryTotals, "requests" | "totalTokens" | "measuredRequests" | "reportedRequests" | "coverageRatio">;
   locale: Locale;
   t: TFn;
 }) {

@@ -73,7 +73,7 @@ const section = () => host.querySelector("#usage-section-apps");
 
 test("defaults to last 30 days, all apps and all devices without persisting selections", async () => {
   await render();
-  expect(calls[0]).toContain("client=all&device=all&range=30d&surface=all");
+  expect(calls.find(url => new URL(url).pathname === "/api/usage")).toContain("client=all&device=all&range=30d&surface=all");
   expect(host.querySelector('[aria-pressed="true"]')?.textContent).toBe("30d");
   await click(host.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')!);
   expect(radio("All apps").getAttribute("aria-checked")).toBe("true");

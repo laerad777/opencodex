@@ -16,7 +16,7 @@ export { handleComboRoutes } from "./combo-routes";
 export { handleDecisionRoutes } from "./decision-routes";
 export { handleSystemRoutes } from "./system-routes";
 export { handleSidebarRoutes } from "./sidebar-routes";
-export { handleUsageTimelineRoutes } from "./usage-timeline-routes";
+export { handleUsageReadRoutes } from "./usage-read-routes";
 export { handleCompanionRoutes } from "./companion-routes";
 export { handleCodexPromptRoutes } from "./codex-prompt-routes";
 export { handleIntegrationRoutes } from "./integration-routes";
