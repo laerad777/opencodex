@@ -254,6 +254,55 @@ function nodeHasOcxCost(row: Row): boolean {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+/** True when a source field or list cannot be treated as direct-only. */
+function marksNonDirectSource(value: unknown, filter: SourceFilter): boolean {
+  if (value === undefined || value === null) return false;
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (filter.direct(entry) === null) return true;
+    }
+    return false;
+  }
+  if (typeof value === "object") {
+    for (const key of Object.keys(value as Row)) {
+      if (filter.direct(key) === null) return true;
+    }
+    return false;
+  }
+  return filter.direct(value) === null;
+}
+
+function rowHasNonDirectEvidence(row: Row, filter: SourceFilter): boolean {
+  return isOcxNode(row.node)
+    || nodeHasOcxCost(row)
+    || marksNonDirectSource(row.source, filter)
+    || marksNonDirectSource(row.sources, filter);
+}
+
+/**
+ * Payload-wide OCX / non-direct evidence that forbids admitting unattributed machines.
+ * Scans totals, by_source, by_provider, by_model, series, and every by_node row (including
+ * OCX-only rows that never enter Direct counts).
+ */
+function payloadHasNonDirectEvidence(body: Row, nodes: Row[], filter: SourceFilter): boolean {
+  if (nodeHasOcxCost(record(body.totals ?? {}, "totals"))) return true;
+  for (const table of [
+    rows(body.by_source, "by_source"),
+    rows(body.by_provider, "by_provider"),
+    rows(body.by_model, "by_model"),
+    rows(body.series, "series"),
+  ]) {
+    if (!table) continue;
+    for (const row of table) {
+      if (rowHasNonDirectEvidence(row, filter)) return true;
+    }
+  }
+  for (const row of nodes) {
+    if (rowHasNonDirectEvidence(row, filter)) return true;
+  }
+  return filter.sawNonDirect;
+}
+
 /**
  * Keep attributed direct nodes; for unattributed `by_node` rows, only keep them when the payload
  * contains zero non-direct traffic and the machine totals reconcile to the verified source totals.
@@ -313,6 +362,10 @@ export function normalizeExternalDirectUsage(payload: unknown, requested: Extern
   const byModel = rows(body.by_model, "by_model");
   if (!bySource && !byModel && !series) invalid("payload: no per-source rows");
 
+  const nodeRows = rows(body.by_node, "by_node") ?? [];
+  // Scan payload-wide non-direct evidence before reading attributed tables so ignored /
+  // OCX-only rows (including dropped oracle-ocx machines) still forbid unattributed nodes.
+  const hasNonDirectEvidence = payloadHasNonDirectEvidence(body, nodeRows, filter);
   const days = readDays(series ?? [], window, filter);
   const models = readModels(byModel ?? [], filter);
   const sourceRows = bySource?.flatMap(row => {
@@ -321,9 +374,9 @@ export function normalizeExternalDirectUsage(payload: unknown, requested: Extern
   });
   const sources = mergeBySource(sourceRows ?? (byModel ? models : days.flatMap(day => day.sources)));
   const totals = sumTotals(sources);
-  const allowUnattributed = !filter.sawNonDirect;
+  const allowUnattributed = !hasNonDirectEvidence && !filter.sawNonDirect;
   const { nodes, reconciled: nodesReconciled } = readNodes(
-    rows(body.by_node, "by_node") ?? [],
+    nodeRows,
     filter,
     totals,
     allowUnattributed,

@@ -76,8 +76,15 @@ export interface UsageOriginReport {
 }
 
 function addExact(a: number, b: number): number | string {
-  const sum = BigInt(a) + BigInt(b);
-  return sum <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(sum) : sum.toString();
+  if (Number.isInteger(a) && Number.isInteger(b)) {
+    const sum = BigInt(a) + BigInt(b);
+    return sum <= BigInt(Number.MAX_SAFE_INTEGER) && sum >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? Number(sum)
+      : sum.toString();
+  }
+  const sum = a + b;
+  if (!Number.isFinite(sum)) throw new RangeError("usage count overflow");
+  return sum;
 }
 
 function withExactDayTotals(day: UsageDay, addRequests: number, addTokens: number): UsageDay {
@@ -143,7 +150,13 @@ export function usageOriginReport(direct: ExternalDirectReport, ocx: UsageRespon
 
 /** Exact integer display for All-scope cards that may exceed Number.MAX_SAFE_INTEGER. */
 export function formatExactCount(value: number | string, locale: string): string {
-  return new Intl.NumberFormat(locale).format(typeof value === "number" ? value : BigInt(value));
+  if (typeof value === "string") return new Intl.NumberFormat(locale).format(BigInt(value));
+  if (Number.isInteger(value)) {
+    return Number.isSafeInteger(value)
+      ? new Intl.NumberFormat(locale).format(value)
+      : new Intl.NumberFormat(locale).format(BigInt(value));
+  }
+  return new Intl.NumberFormat(locale).format(value);
 }
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);

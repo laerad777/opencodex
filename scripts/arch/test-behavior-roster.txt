@@ -40386,6 +40386,7 @@
 # external current request guidance
 1	skips current-request guidance when the latest user text is empty
 # external direct usage
+1	DNS resolution honors the shared deadline
 1	OCX rows contribute nothing however large they are, and every breakdown adds up
 1	a missing source table falls back to model rows, and bare totals are never trusted
 1	a stated total that counts thinking twice is recomputed from its parts
@@ -40396,6 +40397,8 @@
 1	every upstream failure degrades to a reason without following redirects
 1	malformed numbers, shapes and windows are rejected
 1	money and count overflows reject the payload
+1	payload-wide OCX evidence omits matching unattributed machines
+1	pinned HTTPS bodies over 8 MiB are too_large
 1	renamed-host unattributed OCX poison is omitted from Direct machines
 # external image wire matrix
 18	`${ingress.name} ${placement} images -> ${target}`

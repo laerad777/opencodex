@@ -105,6 +105,14 @@ test("All combines OCX and Direct counters with exact BigInt arithmetic", () => 
   expect(report.totalTokens).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toString());
   expect(formatExactCount(report.totalTokens, "en")).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toLocaleString("en"));
   expect(report.requests).toBe(15 + direct.totals.requests);
+
+  const fractional = usageOriginReport(direct, {
+    ...ocx,
+    summary: { ...ocx.summary, totalTokens: 1.5, requests: 1 },
+    days: [{ date: "2026-12-30", requests: 1, totalTokens: 1.5, models: [] }],
+  } as UsageResponse);
+  expect(fractional.totalTokens).toBe(1.5 + direct.totals.totalTokens);
+  expect(formatExactCount(fractional.totalTokens, "en")).toBe((1.5 + direct.totals.totalTokens).toLocaleString("en"));
 });
 
 test("a stock install shows the native report with no origin control", async () => {
@@ -118,6 +126,66 @@ test("a stock install shows the native report with no origin control", async () 
   await mount();
   expect(originControl()).not.toBeNull();
   expect(report()).toBe(stock);
+});
+
+async function applyPre2020Window() {
+  const win = dom.window;
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>(".usage-range-toggle")!.click();
+  });
+  const inputs = [...host.querySelectorAll<HTMLInputElement>("input[type='datetime-local']")];
+  expect(inputs).toHaveLength(2);
+  await act(async () => {
+    for (const [input, value] of [[inputs[0]!, "2019-12-29T00:00"], [inputs[1]!, "2019-12-30T00:00"]] as const) {
+      input.value = value;
+      input.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+      input.dispatchEvent(new win.Event("change", { bubbles: true }) as unknown as Event);
+    }
+    host.querySelector<HTMLFormElement>("#usage-range-panel")!
+      .dispatchEvent(new win.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+  });
+}
+
+test("disabled capability stays disabled across a pre-2020 window", async () => {
+  let directCalls = 0;
+  direct = () => {
+    directCalls += 1;
+    return Response.json({ status: "disabled" });
+  };
+  await mount();
+  expect(originControl()).toBeNull();
+  const before = directCalls;
+  await applyPre2020Window();
+  expect(directCalls).toBe(before);
+  expect(originControl()).toBeNull();
+});
+
+test("enabled capability keeps scope controls on a synthetic empty pre-2020 window", async () => {
+  let directCalls = 0;
+  direct = window => {
+    directCalls += 1;
+    return available(window);
+  };
+  await mount();
+  expect(originControl()).not.toBeNull();
+  const before = directCalls;
+  await applyPre2020Window();
+  expect(directCalls).toBe(before);
+  expect(originControl()).not.toBeNull();
+});
+
+test("unknown capability does not offer scopes from a synthetic empty pre-2020 report", async () => {
+  let directCalls = 0;
+  direct = () => {
+    directCalls += 1;
+    return new Promise(() => {}) as unknown as Response;
+  };
+  await mount();
+  expect(originControl()).toBeNull();
+  const before = directCalls;
+  await applyPre2020Window();
+  expect(directCalls).toBe(before);
+  expect(originControl()).toBeNull();
 });
 
 test("each origin counts its own usage and All is exactly their sum", async () => {

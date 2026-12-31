@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isUsageReport } from "../../gui/src/components/v2-usage/usage-validation";
 import { saveConfig } from "../../src/config";
 import * as destinationPolicy from "../../src/lib/destination-policy";
+import { PinnedHttpError } from "../../src/lib/pinned-http";
 import * as pinnedHttp from "../../src/lib/pinned-http";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
@@ -75,6 +76,13 @@ describe("external direct usage", () => {
       expect(contacted).toHaveLength(4);
       expect(pinned).toHaveLength(1);
 
+      for (const host of ["toString", "constructor", "valueOf", "__proto__"]) {
+        expect(await readExternalDirectUsage(window, { baseUrl: `http://${host}:10180` }))
+          .toEqual({ status: "unavailable", reason: "invalid_config" });
+      }
+      expect(contacted).toHaveLength(4);
+      expect(pinned).toHaveLength(1);
+
       resolve.mockRejectedValue(new Error("external usage URL hostname evil.example resolves to a private-network address (10.0.0.5)"));
       expect(await readExternalDirectUsage(window, { baseUrl: "https://evil.example/" }))
         .toEqual({ status: "unavailable", reason: "invalid_config" });
@@ -83,6 +91,46 @@ describe("external direct usage", () => {
       network.mockRestore();
       resolve.mockRestore();
       pin.mockRestore();
+    }
+  });
+
+  test("DNS resolution honors the shared deadline", async () => {
+    const resolve = spyOn(destinationPolicy, "resolvePublicAddresses").mockImplementation(
+      () => new Promise(() => {}),
+    );
+    const pin = spyOn(pinnedHttp, "pinnedHttpGet").mockImplementation((async () => {
+      throw new Error("should not dial");
+    }) as typeof pinnedHttp.pinnedHttpGet);
+    try {
+      const started = Date.now();
+      await expect(readExternalDirectUsage(window, {
+        baseUrl: "https://usage.example.ts.net/",
+        timeoutMs: 80,
+      })).resolves.toEqual({ status: "unavailable", reason: "timeout" });
+      expect(Date.now() - started).toBeLessThan(230);
+      expect(pin).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+      pin.mockRestore();
+    }
+  });
+
+  test("pinned HTTPS bodies over 8 MiB are too_large", async () => {
+    const pin = spyOn(pinnedHttp, "pinnedHttpGet").mockRejectedValue(
+      new PinnedHttpError("output_byte_limit", "external usage exceeds 8388608 byte cap"),
+    );
+    const resolve = spyOn(destinationPolicy, "resolvePublicAddresses").mockResolvedValue({
+      hostname: "usage.example.ts.net",
+      addresses: [{ address: "93.184.216.34", family: 4 }],
+      privateNetwork: false,
+    });
+    try {
+      expect(await readExternalDirectUsage(window, { baseUrl: "https://usage.example.ts.net/" }))
+        .toEqual({ status: "unavailable", reason: "too_large" });
+      expect(pin).toHaveBeenCalled();
+    } finally {
+      pin.mockRestore();
+      resolve.mockRestore();
     }
   });
 
@@ -136,6 +184,64 @@ describe("external direct usage", () => {
     expect(unattributed.nodes).toEqual([]);
     expect(unattributed.reconciled.nodes).toBe(false);
     expect(unattributed.totals.totalTokens).toBe(expectedDirect(dates.length).totalTokens);
+  });
+
+  test("payload-wide OCX evidence omits matching unattributed machines", () => {
+    const directOnly = {
+      requests: 1, input_tokens: 15, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+      thinking_tokens: 0, total_tokens: 15, ocx_cost_usd: 0, direct_ref_cost_usd: 0,
+    };
+    const machine = { node: "matching-host", status: "active", last_seen_at: "2026-12-31T01:02:03Z", ...directOnly };
+    const directSources = () => ([
+      { source: "agy-direct", ...directOnly },
+    ]);
+    const base = () => ({
+      totals: { ...directOnly, ocx_cost_usd: 0 },
+      series: [{ period: "2026-12-30", ...directOnly, sources: { "agy-direct": { ...directOnly } } }],
+      by_source: directSources(),
+      by_node: [machine],
+      by_provider: [],
+      by_model: [{ source: "agy-direct", provider: "google", model: "gemini", cost_basis: "reference", ...directOnly }],
+      meta: { generated_at: "2026-12-31T01:05:00Z", ...window, granularity: "day" },
+    });
+
+    const costOnly = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.totals.ocx_cost_usd = 0.01;
+      return body;
+    })(), window);
+    expect(costOnly.nodes).toEqual([]);
+    expect(costOnly.reconciled.nodes).toBe(false);
+    expect(costOnly.totals.totalTokens).toBe(15);
+
+    const ocxMachine = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.by_node.push({
+        node: "oracle-ocx", status: "active", last_seen_at: "2026-12-31T01:02:03Z",
+        requests: 1, input_tokens: OCX_POISON_TOKENS, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+        thinking_tokens: 0, total_tokens: OCX_POISON_TOKENS, ocx_cost_usd: 12.5, direct_ref_cost_usd: 0,
+      });
+      return body;
+    })(), window);
+    expect(ocxMachine.nodes).toEqual([]);
+    expect(ocxMachine.reconciled.nodes).toBe(false);
+    expect(ocxMachine.totals.totalTokens).toBe(15);
+
+    const nodeSourceOnly = normalizeExternalDirectUsage((() => {
+      const body = base();
+      body.by_node = [
+        machine,
+        {
+          node: "relay", source: "mystery", status: "active", last_seen_at: "2026-12-31T01:02:03Z",
+          requests: 1, input_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, output_tokens: 0,
+          thinking_tokens: 0, total_tokens: 1, ocx_cost_usd: 0, direct_ref_cost_usd: 0,
+        },
+      ];
+      return body;
+    })(), window);
+    expect(nodeSourceOnly.nodes).toEqual([]);
+    expect(nodeSourceOnly.reconciled.nodes).toBe(false);
+    expect(nodeSourceOnly.totals.totalTokens).toBe(15);
   });
 
   test("component and cost mismatches flip reconciliation flags", () => {

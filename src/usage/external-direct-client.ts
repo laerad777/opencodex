@@ -1,6 +1,6 @@
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { assessUrlDestination, resolvePublicAddresses } from "../lib/destination-policy";
-import { pinnedHttpGet } from "../lib/pinned-http";
+import { PinnedHttpError, pinnedHttpGet } from "../lib/pinned-http";
 import {
   ExternalUsagePayloadError, normalizeExternalDirectUsage,
   type ExternalDirectUnavailableReason, type ExternalDirectUsage, type ExternalDirectWindow,
@@ -8,9 +8,7 @@ import {
 
 const EXTERNAL_USAGE_TIMEOUT_MS = 2_000;
 const EXTERNAL_USAGE_MAX_BYTES = 8 * 1024 * 1024;
-const PLAIN_HTTP_HOSTS: Record<string, true> = {
-  "127.0.0.1": true, localhost: true, "[::1]": true,
-};
+const PLAIN_HTTP_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 /** The configured aggregator base, or null when it is not an address this proxy may contact. */
 function parseExternalUsageBaseUrl(raw: string): URL | null {
@@ -18,7 +16,7 @@ function parseExternalUsageBaseUrl(raw: string): URL | null {
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
   if (url.username || url.password || !url.hostname) return null;
-  if (url.protocol === "http:") return PLAIN_HTTP_HOSTS[url.hostname] ? url : null;
+  if (url.protocol === "http:") return PLAIN_HTTP_HOSTS.has(url.hostname.toLowerCase()) ? url : null;
   if (url.protocol !== "https:") return null;
   const assessment = assessUrlDestination(url.href);
   if (!assessment) return null;
@@ -37,6 +35,8 @@ function summaryUrl(base: URL, window: ExternalDirectWindow): URL {
 
 function failureReason(error: unknown, timeout: AbortSignal): ExternalDirectUnavailableReason {
   if (timeout.aborted) return "timeout";
+  if (error instanceof Error && "code" in error && error.code === "DeadlineExceeded") return "timeout";
+  if (error instanceof PinnedHttpError && error.code === "output_byte_limit") return "too_large";
   if (error instanceof ExternalUsagePayloadError || error instanceof SyntaxError) return "invalid_payload";
   if (error instanceof Error && "code" in error && error.code === "UnexpectedRedirect") return "redirect";
   // Destination / DNS policy failures happen before any outbound request body is read.
@@ -47,7 +47,11 @@ function failureReason(error: unknown, timeout: AbortSignal): ExternalDirectUnav
   return "unreachable";
 }
 
-async function fetchExternalSummary(target: URL, signal: AbortSignal): Promise<Response> {
+function deadlineExceeded(): Error {
+  return Object.assign(new Error("timeout"), { code: "DeadlineExceeded" });
+}
+
+async function fetchExternalSummary(target: URL, signal: AbortSignal, deadline: number): Promise<Response> {
   const assessment = assessUrlDestination(target.href);
   if (target.protocol === "http:"
     || assessment?.kind === "loopback"
@@ -56,14 +60,27 @@ async function fetchExternalSummary(target: URL, signal: AbortSignal): Promise<R
       redirect: "error", signal, headers: { accept: "application/json" },
     });
   }
-  const resolved = await resolvePublicAddresses(target.href, { context: "external usage URL" });
+  const dnsBudget = Math.max(0, deadline - Date.now());
+  const dns = resolvePublicAddresses(target.href, { context: "external usage URL" });
+  dns.catch(() => {});
+  const timedOut = Promise.withResolvers<never>();
+  const timer = setTimeout(() => timedOut.reject(deadlineExceeded()), dnsBudget);
+  let resolved: { hostname: string; addresses: { address: string; family: number }[]; privateNetwork: boolean };
+  try {
+    resolved = await Promise.race([dns, timedOut.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
   const pinned = resolved.addresses.find(address => address.family === 4) ?? resolved.addresses[0]!;
+  const remaining = Math.max(0, deadline - Date.now());
+  if (remaining <= 0) throw deadlineExceeded();
+  const pinBudget = Math.max(1, remaining);
   const response = await pinnedHttpGet(target.href, pinned, signal, {
     headers: { accept: "application/json" },
     maxBytes: EXTERNAL_USAGE_MAX_BYTES,
-    connectTimeoutMs: EXTERNAL_USAGE_TIMEOUT_MS,
-    firstByteTimeoutMs: EXTERNAL_USAGE_TIMEOUT_MS,
-    inactivityTimeoutMs: EXTERNAL_USAGE_TIMEOUT_MS,
+    connectTimeoutMs: pinBudget,
+    firstByteTimeoutMs: pinBudget,
+    inactivityTimeoutMs: pinBudget,
     context: "external usage",
   });
   if (response.status >= 300 && response.status < 400) {
@@ -82,10 +99,12 @@ export async function readExternalDirectUsage(
   if (!raw) return { status: "disabled" };
   const base = parseExternalUsageBaseUrl(raw);
   if (!base) return { status: "unavailable", reason: "invalid_config" };
-  const timeout = AbortSignal.timeout(options.timeoutMs ?? EXTERNAL_USAGE_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? EXTERNAL_USAGE_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   try {
-    const response = await fetchExternalSummary(summaryUrl(base, window), signal);
+    const response = await fetchExternalSummary(summaryUrl(base, window), signal, deadline);
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       return { status: "unavailable", reason: "http_status" };

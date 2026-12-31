@@ -6,6 +6,8 @@ import { isEmptyDirectWindow, isExternalDirectUsage, type EmptyDirectWindow, typ
 import type { SourceFilter } from "./usage-source";
 
 type OfferedUsage = ExternalDirectReport | { status: "unavailable" };
+type DirectCapability = "unknown" | "enabled" | "disabled";
+
 const EMPTY_DIRECT_REPORT = (window: EmptyDirectWindow): ExternalDirectReport => ({
   status: "ok",
   window: { since: window.since, until: window.until },
@@ -31,8 +33,8 @@ export interface DirectUsageState {
 }
 
 /**
- * Usage recorded outside the proxy. `offered` stays false until this server reports a configured
- * aggregator, so a stock install, an older proxy and a failed first read all show no extra control.
+ * Usage recorded outside the proxy. Capability stays separate from the synthetic empty
+ * pre-2020 report so a disabled install never gains scope controls from that empty shape.
  */
 function useDirectUsage(
   apiBase: string,
@@ -42,23 +44,36 @@ function useDirectUsage(
 ): DirectUsageState {
   const { since, until } = window;
   const empty = isEmptyDirectWindow(window);
+  const [capabilityByBase, setCapabilityByBase] = useState<{ base: string; capability: DirectCapability }>({
+    base: apiBase, capability: "unknown",
+  });
+  const capability = capabilityByBase.base === apiBase ? capabilityByBase.capability : "unknown";
   const key = `ocx.usage.direct:${JSON.stringify([apiBase, since, until, empty, session.generation])}`;
   const load = useCallback(async (signal: AbortSignal): Promise<ExternalDirectUsage> => {
-    if (empty) return EMPTY_DIRECT_REPORT(window);
+    if (empty) {
+      // Disabled installs stay disabled for synthetic empty windows; enabled ones get zeros.
+      if (capability === "disabled") return { status: "disabled" };
+      return EMPTY_DIRECT_REPORT(window);
+    }
     const query = new URLSearchParams({ since, until, granularity: "day" });
     const response = await fetch(`${apiBase}/api/usage/external-direct?${query}`, { signal, cache: "no-store" });
     const next: unknown = response.ok ? await response.json() : null;
     if (!isExternalDirectUsage(next)) throw new Error("direct usage unavailable");
     return next;
-  }, [apiBase, since, until, empty, window]);
+  }, [apiBase, since, until, empty, window, capability]);
   const active = enabled && !session.blocked;
   const resource = useDataSurface<ExternalDirectUsage>(key, [key], load, { isEmpty: () => false, enabled: active });
 
-  const [offeredBy, setOfferedBy] = useState<string | null>(null);
-  const status = active ? resource.data?.status : undefined;
-  if (status === "disabled" && offeredBy === apiBase) setOfferedBy(null);
-  if (status !== undefined && status !== "disabled" && offeredBy !== apiBase) setOfferedBy(apiBase);
-  const offered = active && status !== "disabled" && (status !== undefined || offeredBy === apiBase);
+  // Synthetic empty pre-2020 reports must not flip capability; only real aggregator replies do.
+  const status = active && !empty ? resource.data?.status : undefined;
+  let nextCapability: DirectCapability = capabilityByBase.base === apiBase ? capabilityByBase.capability : "unknown";
+  if (!active) nextCapability = "unknown";
+  else if (status === "disabled") nextCapability = "disabled";
+  else if (status !== undefined) nextCapability = "enabled";
+  if (capabilityByBase.base !== apiBase || capabilityByBase.capability !== nextCapability) {
+    setCapabilityByBase({ base: apiBase, capability: nextCapability });
+  }
+  const offered = active && nextCapability === "enabled";
 
   let usage: OfferedUsage | null = null;
   if (offered && resource.data && resource.data.status !== "disabled") usage = resource.data;
