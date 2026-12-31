@@ -116,6 +116,39 @@ export {
   applyAnthropicOAuthAuth,
   resolveAnthropicMessagesUrl,
 } from "./anthropic-wire";
+const ANTHROPIC_ERROR_TYPE_STATUS: Readonly<Record<string, number>> = {
+  invalid_request_error: 400, authentication_error: 401, billing_error: 402, permission_error: 403, not_found_error: 404,
+  conflict_error: 409, request_too_large: 413, rate_limit_error: 429, timeout_error: 504, overloaded_error: 529,
+};
+
+function anthropicErrorEvent(
+  response: Response,
+  payload: Record<string, unknown>,
+  pendingUsage?: PendingAnthropicUsage,
+): Extract<AdapterEvent, { type: "error" }> {
+  const rawErr = payload.error ?? payload.last_error;
+  const err = isAnthropicRecord(rawErr) ? rawErr : undefined;
+  const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(payload);
+  const veto = explicitVeto || hasNoRetryDirective(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
+  const errorType = typeof err?.type === "string" ? err.type : undefined;
+  const explicitStatus = typeof err?.status === "number" && Number.isInteger(err.status)
+    && err.status >= 400 && err.status <= 599 ? err.status : undefined;
+  const status = explicitStatus ?? (errorType !== undefined && Object.hasOwn(ANTHROPIC_ERROR_TYPE_STATUS, errorType)
+    ? ANTHROPIC_ERROR_TYPE_STATUS[errorType] : undefined);
+  const code = refusalCode
+    ?? (typeof err?.code === "string" ? err.code : errorType === "overloaded_error" ? "overloaded_error" : undefined);
+  const usage = usageFromAnthropic(mergeAnthropicUsage(pendingUsage, payload.usage));
+  return {
+    type: "error",
+    message: typeof err?.message === "string" ? err.message : "Anthropic error",
+    ...(errorType !== undefined ? { errorType } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(veto ? { retryable: false } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+  };
+}
+
 export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetention?: "none" | "short" | "long"): ProviderAdapter {
   const isOAuth = provider.authMode === "oauth";
   const toolNames = buildToolNameTransforms(provider);
@@ -453,7 +486,16 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       /** The open server-side web_search / web_fetch / advisor call, until its result block. */
       let serverSearch: { id: string; name: string; json: string; streaming: boolean } | undefined;
 
-      const emitDone = function* (): Generator<AdapterEvent> {
+      const closeOpenToolCall = () => {
+        if (!currentToolCallId) return;
+        budget.closeCall(currentToolCallId);
+        currentToolCallId = "";
+        currentToolCallJson = "";
+        currentToolCallJsonTail = "";
+        currentToolCallJsonBytes = 0;
+      };
+
+      const emitDone = function* (finishReplay = true): Generator<AdapterEvent> {
         if (emittedDone) return;
         emittedDone = true;
         // An `error` stop reason is a failed generation, not a stop. Forwarding it as `done`
@@ -478,7 +520,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           usage: usageFromAnthropic(pendingUsage),
           ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
         };
-        replayCapture?.finish(done);
+        if (finishReplay) replayCapture?.finish(done);
         yield done;
       };
 
@@ -528,6 +570,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 // Even an unmodeled server tool or empty block is semantic progress.
                 // Fence replays before a later refusal; unknown blocks must not look like pings.
                 yield { type: "heartbeat", replayUnsafe: true };
+                closeOpenToolCall();
                 currentBlockType = block.type;
                 if (block.type === "thinking") {
                   // Preserve even a display:omitted block boundary. The bridge can then
@@ -642,18 +685,16 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                   // The non-stream path repairs an unparseable payload in toolUseArguments(); the stream
                   // cannot, because the fragments are already downstream.
                   if (!streamedToolArgumentsParse(currentToolCallJson)) {
+                    const usage = usageFromAnthropic(pendingUsage);
                     yield {
                       type: "error",
                       message: "Anthropic stream sent malformed tool_use arguments (invalid JSON)",
+                      ...(usage !== undefined ? { usage } : {}),
                     };
                     return;
                   }
                   yield { type: "tool_call_end" };
-                  budget.closeCall(currentToolCallId);
-                  currentToolCallId = "";
-                  currentToolCallJson = "";
-                  currentToolCallJsonTail = "";
-                  currentToolCallJsonBytes = 0;
+                  closeOpenToolCall();
                 }
                 currentBlockType = "";
                 break;
@@ -678,31 +719,21 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 break;
               }
               case "error": {
-                const err = (data.error ?? data.last_error) as { message?: unknown; type?: unknown; code?: unknown; status?: unknown } | undefined;
-                const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(data);
-                const veto = explicitVeto || hasNoRetryDirective(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
-                yield { type: "error", message: typeof err?.message === "string" ? err.message : "Anthropic error",
-                  ...(typeof err?.type === "string" ? { errorType: err.type } : {}),
-                  ...(typeof err?.code === "string" ? { code: err.code } : {}),
-                  ...(typeof err?.status === "number" && Number.isInteger(err.status) && err.status >= 400 && err.status <= 599
-                    ? { status: err.status } : {}),
-                  ...(refusalCode === undefined ? {} : { code: refusalCode }),
-                  ...(veto ? { retryable: false } : {}),
-                  ...(veto || refusalCode !== undefined
-                    ? { usage: usageFromAnthropic(mergeAnthropicUsage(pendingUsage, data.usage)) } : {}),
-                };
+                yield anthropicErrorEvent(response, data, pendingUsage);
                 return;
               }
         }
       }
       } catch (error) {
         if (!isTranslatorBudgetExceededError(error)) throw error;
+        const usage = usageFromAnthropic(pendingUsage);
         yield {
           type: "error",
           status: 502,
           errorType: "upstream_error",
           code: "translation_buffer_limit",
           message: "upstream translation buffer exceeded the safe limit",
+          ...(usage !== undefined ? { usage } : {}),
         };
         // The budget error IS the terminal event for this stream. Falling through to the
         // EOF handling below could append tool_call_end/done after it, violating the
@@ -715,30 +746,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       if (!emittedDone) {
         // Fail closed on transport EOF. Compatible providers may omit message_stop after message_delta.stop_reason.
         if (pendingStopReason !== undefined) {
-          // Same rule as emitDone: an `error` stop reason is a failed generation, not a stop.
-          if (pendingStopReason === "error") {
-            emittedDone = true;
-            yield {
-              type: "error",
-              message: "upstream ended the turn with stop_reason \"error\"",
-              status: 502,
-              errorType: "upstream_error",
-              usage: usageFromAnthropic(pendingUsage),
-            };
-            return;
-          }
-          // Same rule as emitDone: refusal / content_filter is a permanent decision, not a disconnect.
-          if (isAnthropicContentFilterStopReason(pendingStopReason)) {
-            emittedDone = true;
-            yield anthropicContentFilterIncomplete(pendingStopReason, usageFromAnthropic(pendingUsage));
-            return;
-          }
-          emittedDone = true;
-          yield {
-            type: "done",
-            usage: usageFromAnthropic(pendingUsage),
-            ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
-          };
+          yield* emitDone(false);
         } else if (provider.anthropicEofTolerance === true) {
           // AgentRouter-style compatibility profile: the upstream can close the stream after valid
           // content without terminal frames.
@@ -791,24 +799,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         return batch;
       };
       if (json.type === "error" || json.error != null || json.last_error != null) {
-        const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(json);
-        const veto = explicitVeto || hasNoRetryDirective(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
-        // Any 2xx error envelope is still an error: falling through would find no `content` and
-        // report an empty success. Mirror the streaming `error` frame for both ordinary and
-        // veto/refusal envelopes.
-        const err = json.error ?? json.last_error;
-        const errRecord = isAnthropicRecord(err) ? err : undefined;
-        return finishWithEvents([{
-          type: "error",
-          message: typeof errRecord?.message === "string" ? errRecord.message : "Anthropic error",
-          ...(typeof errRecord?.type === "string" ? { errorType: errRecord.type } : {}),
-          ...(typeof errRecord?.code === "string" ? { code: errRecord.code } : {}),
-          ...(typeof errRecord?.status === "number" && Number.isInteger(errRecord.status)
-            && errRecord.status >= 400 && errRecord.status <= 599 ? { status: errRecord.status } : {}),
-          ...(refusalCode === undefined ? {} : { code: refusalCode }),
-          ...(veto ? { retryable: false } : {}),
-          ...(veto || refusalCode !== undefined ? { usage: usageFromAnthropic(json.usage) } : {}),
-        }]);
+        return finishWithEvents([anthropicErrorEvent(response, json)]);
       }
       const rawContent: unknown = json.content;
       // `content` is claimed model output inside a well-formed response, so it is governed by the #1332

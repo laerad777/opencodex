@@ -43,7 +43,10 @@ export async function enterImageDecode(signal?: AbortSignal): Promise<() => void
     });
   }
   if (!transferred) activeImageDecodes++;
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     const next = imageDecodeWaiters.shift();
     if (next) next();
     else activeImageDecodes--;

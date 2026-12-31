@@ -187,7 +187,7 @@ export function anthropicFailedStatus(error: Rec, message: string): number {
   if (isContextOverflowError(error, message)) return 400;
   return code === "translation_buffer_limit"
     ? 413
-    : typeof error.status === "number"
+    : typeof error.status === "number" && Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
       ? error.status
       : httpStatusFromTerminalError({
         type: typeof error.type === "string" ? error.type : undefined,

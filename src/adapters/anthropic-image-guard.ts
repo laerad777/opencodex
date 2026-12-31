@@ -49,7 +49,8 @@ function pngDimensions(b: Uint8Array): ImageDimensions | null {
   // 8-byte signature + IHDR chunk (len+type at 8..16, data at 16).
   if (b.length < 24) return null;
   if (b[0] !== 0x89 || b[1] !== 0x50 || b[2] !== 0x4e || b[3] !== 0x47) return null;
-  return { width: u32be(b, 16), height: u32be(b, 20) };
+  const width = u32be(b, 16), height = u32be(b, 20);
+  return width > 0 && height > 0 ? { width, height } : null;
 }
 
 function jpegDimensions(b: Uint8Array): ImageDimensions | null {
@@ -63,7 +64,8 @@ function jpegDimensions(b: Uint8Array): ImageDimensions | null {
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { o += 2; continue; }
     // SOF0-SOF15 carry dimensions, excluding DHT(0xc4)/JPG(0xc8)/DAC(0xcc).
     if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return { height: u16be(b, o + 5), width: u16be(b, o + 7) };
+      const height = u16be(b, o + 5), width = u16be(b, o + 7);
+      return width > 0 && height > 0 ? { height, width } : null;
     }
     if (marker === 0xd9 || marker === 0xda) return null; // EOI / start of scan: no SOF found
     const len = u16be(b, o + 2);
@@ -76,7 +78,8 @@ function jpegDimensions(b: Uint8Array): ImageDimensions | null {
 function gifDimensions(b: Uint8Array): ImageDimensions | null {
   if (b.length < 10) return null;
   if (b[0] !== 0x47 || b[1] !== 0x49 || b[2] !== 0x46) return null;
-  return { width: u16le(b, 6), height: u16le(b, 8) };
+  const width = u16le(b, 6), height = u16le(b, 8);
+  return width > 0 && height > 0 ? { width, height } : null;
 }
 
 function webpDimensions(b: Uint8Array): ImageDimensions | null {

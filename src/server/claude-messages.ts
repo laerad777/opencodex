@@ -1193,16 +1193,14 @@ async function handleClaudeMessagesWithBudget(
     } catch { /* keep fallback message */ }
     const replayRefusal = refusalCode !== undefined;
     const upstreamRetryAfter = response.headers.get("retry-after");
-    const retryAfter = replayRefusal || explicitVeto || contextError
+    const clientRetryAfter = replayRefusal || explicitVeto || contextError
       ? undefined
-      : resolveClientRetryAfter({
+      : formatClientRetryAfter(upstreamRetryAfter)
+        ?? formatClientRetryAfter(resolveClientRetryAfter({
           status: response.status,
           message,
-          upstreamRetryAfter,
-        })
-        // Instant-retry "0" is a valid client directive but rejected by cooldown parsers.
-        // Preserve it so it still wins over the transient "2" fallback (claude-529 mapping).
-        ?? (upstreamRetryAfter?.trim() === "0" ? "0" : undefined);
+          upstreamRetryAfter: null,
+        }));
     // Transient upstream 5xx (already retried pre-stream, 010): reclassify as Anthropic
     // 529 overloaded_error so the Claude Code client applies its built-in backoff retry
     // instead of dying on a fatal api_error (260716 sol-builder incident). The request
@@ -1222,9 +1220,8 @@ async function handleClaudeMessagesWithBudget(
       ? replayRefusedStatus(refusalCode, explicitVeto)
       : nativeMainFence ? 503 : contextError ? 400 : transient ? 529 : response.status;
     const outHeaders = new Headers({ "Content-Type": "application/json" });
-    const clientRetryAfter = formatClientRetryAfter(retryAfter);
     if (clientRetryAfter) outHeaders.set("Retry-After", clientRetryAfter);
-    else if (transient) outHeaders.set("Retry-After", "2");
+    else if (transient || outStatus === 529) outHeaders.set("Retry-After", "2");
     for (const [name, value] of Object.entries(messagesLimitHeadersOf(response))) outHeaders.set(name, value);
     if (replayRefusal || explicitVeto) applyReplayRefusalClientHeaders(outHeaders, refusalCode, explicitVeto);
     const localCapability = response.status === 400 && originalCode === "provider_capability_unsupported"
