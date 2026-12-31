@@ -26,6 +26,7 @@ import { accountsV2Copy } from "./v2-pages/accounts-copy";
 import { accountQuotaHistoryCopy } from "./v2-pages/account-quota-history-copy";
 import { subagentsV2Copy } from "./v2-pages/subagents-copy";
 import { usageV2Copy } from "./v2-pages/usage-copy";
+import { usageDirectCopy } from "./v2-pages/usage-direct-copy";
 import { logsV2Copy } from "./v2-pages/logs-copy";
 import { connectV2Copy } from "./v2-pages/connect-copy";
 import { startupV2Copy } from "./v2-pages/startup-copy";
@@ -87,6 +88,7 @@ export const de: Record<TKey, string> = {
   ...accountQuotaHistoryCopy("de"),
   ...subagentsV2Copy("de"),
   ...usageV2Copy("de"),
+  ...usageDirectCopy("de"),
   ...logsV2Copy("de"),
   ...connectV2Copy("de"),
   ...startupV2Copy("de"),

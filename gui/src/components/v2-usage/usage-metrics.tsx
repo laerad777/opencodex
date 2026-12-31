@@ -32,7 +32,7 @@ function UsageHint({ text }: { text: string }) {
   );
 }
 
-function Stat({ label, term, hint, value, spark, foot, meter }: {
+export function Stat({ label, term, hint, value, spark, foot, meter }: {
   label: string;
   term?: string;
   hint?: string;

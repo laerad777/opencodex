@@ -75,6 +75,17 @@
     ]
   },
   {
+    "path": "direct-usage.md",
+    "tier": 5,
+    "title": "Direct Usage",
+    "scope": "Usage recorded outside the proxy: the opt-in aggregator read, its counting rules and the Usage page scopes.",
+    "documents": [
+      "src/usage/",
+      "src/server/management/",
+      "gui/"
+    ]
+  },
+  {
     "path": "usage-ledger-storage.md",
     "tier": 5,
     "title": "Usage Ledger Storage",

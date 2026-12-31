@@ -287,6 +287,8 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "GET", path: "/api/usage/source-facets", module: "server/management/logs-usage-routes", mutates: false, exempt: { reason: "session-only", why: "Usage source facets require a current dashboard session and refuse raw admin and data keys." } },
   // server/management/usage-timeline-routes
   { method: "GET", path: "/api/usage/timeline", module: "server/management/usage-timeline-routes", mutates: false },
+  // server/management/external-usage-routes
+  { method: "GET", path: "/api/usage/external-direct", module: "server/management/external-usage-routes", mutates: false, exempt: { reason: "gui-only", why: "Feeds the Usage page's direct-usage scope from the operator's own aggregator, which already publishes the same summary at /api/v1/summary for scripts." } },
   // server/management/advisor-routes
   { method: "GET", path: "/api/advisor/settings", module: "server/management/advisor-routes", mutates: false },
   { method: "GET", path: "/api/advisor/activity", module: "server/management/advisor-routes", mutates: false },
