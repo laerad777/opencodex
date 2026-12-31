@@ -46,10 +46,11 @@ indexes or the summary cache.
 disabled install never gains scope controls from that empty shape. It offers All, OCX and Direct once
 capability is `enabled`. OCX is the default and renders the native report unchanged. All and Direct
 request the native report without app, device or classifier filters, because direct rows carry none of
-them. All is the native summary plus direct totals with exact integer or finite fractional addition;
-the API list-price cost and the direct reference cost are never added together. Combined day rows keep
-`exactRequests` / `exactTotalTokens` (number or decimal string) so summary cards, bar labels, tooltips
-and bar heights all use the full combined magnitude — never dropping either ledger on overflow.
+them. All is the native summary plus direct totals with scaled-BigInt exact decimal addition
+(`gui/src/components/v2-usage/exact-count.ts`); the API list-price cost and the direct reference cost
+are never added together. Combined day rows keep `exactRequests` / `exactTotalTokens` as canonical
+decimal strings so summary cards, bar/heatmap labels and tooltips never round through IEEE-754 —
+`Number(...)` stays only for chart geometry.
 
 Aggregator days are UTC and proxy days are local. `directUsageWindow` in
 `gui/src/components/v2-usage/usage-direct.ts` requests the same date labels the report shows, so days

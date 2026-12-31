@@ -1,5 +1,6 @@
 import type { ExternalDirectReport, ExternalDirectTotals, ExternalDirectUsage, ExternalDirectWindow } from "../../../../src/usage/external-direct";
 import type { UsageTimeWindow } from "../../usage-time-range";
+import { addExact, type ExactCount } from "./exact-count";
 import { isoDate, type Range, type UsageDay, type UsageResponse } from "./usage-model";
 
 /** Which ledger the report counts: the proxy's own, usage recorded outside it, or both. */
@@ -68,30 +69,18 @@ export interface UsageOriginModel extends UsageSourceRow {
 }
 
 export interface UsageOriginReport {
-  requests: number | string;
-  totalTokens: number | string;
+  requests: ExactCount;
+  totalTokens: ExactCount;
   days: UsageDay[];
   sources: UsageSourceRow[];
   models: UsageOriginModel[];
 }
 
-function addExact(a: number, b: number): number | string {
-  if (Number.isInteger(a) && Number.isInteger(b)) {
-    const sum = BigInt(a) + BigInt(b);
-    return sum <= BigInt(Number.MAX_SAFE_INTEGER) && sum >= BigInt(Number.MIN_SAFE_INTEGER)
-      ? Number(sum)
-      : sum.toString();
-  }
-  const sum = a + b;
-  if (!Number.isFinite(sum)) throw new RangeError("usage count overflow");
-  return sum;
-}
-
 function withExactDayTotals(day: UsageDay, addRequests: number, addTokens: number): UsageDay {
-  const requests = addExact(day.requests, addRequests);
-  const totalTokens = addExact(day.totalTokens, addTokens);
-  const plotRequests = typeof requests === "number" ? requests : Number(requests);
-  const plotTokens = typeof totalTokens === "number" ? totalTokens : Number(totalTokens);
+  const requests = addExact(day.exactRequests ?? day.requests, addRequests);
+  const totalTokens = addExact(day.exactTotalTokens ?? day.totalTokens, addTokens);
+  const plotRequests = Number(requests);
+  const plotTokens = Number(totalTokens);
   return {
     ...day,
     requests: Number.isFinite(plotRequests) ? plotRequests : day.requests,
@@ -142,7 +131,7 @@ export function usageOriginReport(direct: ExternalDirectReport, ocx: UsageRespon
   };
 }
 
-export { formatExactCount } from "./usage-model";
+export { formatExactCount } from "./exact-count";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

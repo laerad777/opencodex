@@ -50,7 +50,7 @@ export function UsageOriginControl({ origin, onOrigin, t }: { origin: UsageOrigi
 /** Abbreviated for scanning, exact on hover. */
 function Tokens({ value, locale }: { value: number | string; locale: Locale }) {
   const exact = formatExactCount(value, locale);
-  return <span className="usage-cell-main mono" title={exact}>{typeof value === "number" ? formatTokens(value, locale) : exact}</span>;
+  return <span className="usage-cell-main mono" title={exact}>{typeof value === "number" && Number.isSafeInteger(value) ? formatTokens(value, locale) : exact}</span>;
 }
 
 function SourceName({ source }: { source: string }) {
@@ -102,7 +102,7 @@ function OriginCards({ report, direct, ocx, activeDays, locale, t }: {
         <div className="grid grid-cols-1 *:-mt-px *:-ml-px *:border-t *:border-l *:border-line @md:grid-cols-2 @3xl:grid-cols-4">
           <Stat label={t("usage.card.requests")} value={formatExactCount(report.requests, locale)}
             foot={ocx ? requestSplit(ocx.summary.requests, totals.requests) : t("usageV2.activeDaysFoot", { days: number.format(activeDays) })} />
-          <Stat label={t("usage.card.totalTokens")} value={typeof report.totalTokens === "number" ? formatTokens(report.totalTokens, locale) : formatExactCount(report.totalTokens, locale)}
+          <Stat label={t("usage.card.totalTokens")} value={formatExactCount(report.totalTokens, locale)}
             foot={ocx ? tokenSplit(ocx.summary.totalTokens, totals.totalTokens) : t("usage.heatmap.tooltipTokens", { tokens: number.format(totals.totalTokens) })} />
           {ocx && <Stat label={t("usageDirect.ocxCost")} hint={`${t("usage.cost.total")}. ${t("usage.cost.disclaimer")}`}
             value={cost(ocx.summary.estimatedCostUsd)} foot={t("usage.col.apiListPrice")} />}
@@ -158,7 +158,7 @@ function DirectTokenCells({ totals, locale }: { totals: ExternalDirectTotals; lo
   );
 }
 
-function OriginModelRow({ row, total, detailed, locale, t }: { row: UsageOriginModel; total: number | string; detailed: boolean; locale: Locale; t: TFn }) {
+function OriginModelRow({ row, total, detailed, locale, t }: { row: UsageOriginModel; total: string; detailed: boolean; locale: Locale; t: TFn }) {
   const provider = formatProviderDisplayName(row.provider, t);
   return (
     <tr>

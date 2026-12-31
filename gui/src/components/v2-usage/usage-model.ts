@@ -5,6 +5,8 @@ import type { Locale, TFn } from "../../i18n/shared";
 import { formatTokens } from "../../format-tokens";
 export { formatOptionalPct } from "../../intl-formatters";
 import type { UsageReadMetadata } from "../../usage-summary-resource";
+import { formatExactCount, type ExactCount } from "./exact-count";
+export { formatExactCount };
 
 export type Range = "all" | "30d" | "7d";
 type UsageSurface = "all" | "codex" | "claude" | "grok";
@@ -57,8 +59,8 @@ export interface UsageDay {
   reportedRequests?: number;
   totalTokens: number;
   /** Combined All-scope day total when integer addition exceeds Number.MAX_SAFE_INTEGER or stays fractional. */
-  exactRequests?: number | string;
-  exactTotalTokens?: number | string;
+  exactRequests?: ExactCount;
+  exactTotalTokens?: ExactCount;
   /** Newer proxies price each day; older ones omit it. */
   estimatedCostUsd?: number;
   models: UsageDayModel[];
@@ -276,9 +278,7 @@ export function formatCalendarDate(date: string, locale: Locale): string {
 }
 
 export function dayPlotTokens(day: Pick<UsageDay, "totalTokens" | "exactTotalTokens">): number {
-  return typeof day.exactTotalTokens === "number" ? day.exactTotalTokens
-    : typeof day.exactTotalTokens === "string" ? Number(day.exactTotalTokens)
-      : day.totalTokens;
+  return typeof day.exactTotalTokens === "string" ? Number(day.exactTotalTokens) : day.totalTokens;
 }
 
 export function dayDetail(
@@ -299,16 +299,6 @@ export function dayDetail(
   });
 }
 
-/** Exact integer display for All-scope counts that may exceed Number.MAX_SAFE_INTEGER. */
-export function formatExactCount(value: number | string, locale: string): string {
-  if (typeof value === "string") return new Intl.NumberFormat(locale).format(BigInt(value));
-  if (Number.isInteger(value)) {
-    return Number.isSafeInteger(value)
-      ? new Intl.NumberFormat(locale).format(value)
-      : new Intl.NumberFormat(locale).format(BigInt(value));
-  }
-  return new Intl.NumberFormat(locale).format(value);
-}
 
 /** Fixed-position style that keeps a chart tooltip inside the viewport gutters. */
 export function chartTipPosition(rect: DOMRect): CSSProperties {
@@ -359,8 +349,8 @@ export interface HeatmapCell {
   date: string;
   requests: number;
   totalTokens: number;
-  exactRequests?: number | string;
-  exactTotalTokens?: number | string;
+  exactRequests?: ExactCount;
+  exactTotalTokens?: ExactCount;
   measuredRequests?: number;
   reportedRequests?: number;
   level: 0 | 1 | 2 | 3 | 4;

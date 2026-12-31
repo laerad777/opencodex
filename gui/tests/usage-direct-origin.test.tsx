@@ -7,6 +7,7 @@ import { expectedDirect, externalUsageSummary } from "../../tests/helpers/extern
 import { resetApiAuthFetchForTests } from "../src/api";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
 import { dayDetail, dayPlotTokens } from "../src/components/v2-usage/usage-model";
+import { addExact } from "../src/components/v2-usage/exact-count";
 import { directUsageWindow, formatExactCount, usageOriginReport } from "../src/components/v2-usage/usage-direct";
 import { LanguageProvider } from "../src/i18n/provider";
 import Usage from "../src/pages/Usage";
@@ -105,15 +106,23 @@ test("All combines OCX and Direct counters with exact BigInt arithmetic", () => 
   const report = usageOriginReport(direct, ocx);
   expect(report.totalTokens).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toString());
   expect(formatExactCount(report.totalTokens, "en")).toBe((BigInt(huge) + BigInt(direct.totals.totalTokens)).toLocaleString("en"));
-  expect(report.requests).toBe(15 + direct.totals.requests);
+  expect(report.requests).toBe(String(15 + direct.totals.requests));
+
+  expect(formatExactCount(addExact(huge, 1.5), "en")).toBe("9,007,199,254,740,991.5");
+  expect(addExact(huge, 0.25)).toBe("9007199254740990.25");
+  expect(addExact(huge, 1e-7)).toBe("9007199254740990.0000001");
+  expect(addExact(huge, 15)).toBe("9007199254741005");
+  expect(addExact(1.5, 15)).toBe("16.5");
+  expect(addExact(1.5, 1.5)).toBe("3");
+  expect(addExact(-0, 0)).toBe("0");
 
   const fractional = usageOriginReport(direct, {
     ...ocx,
     summary: { ...ocx.summary, totalTokens: 1.5, requests: 1 },
     days: [{ date: "2026-12-30", requests: 1, totalTokens: 1.5, models: [] }],
   } as UsageResponse);
-  expect(fractional.totalTokens).toBe(1.5 + direct.totals.totalTokens);
-  expect(formatExactCount(fractional.totalTokens, "en")).toBe((1.5 + direct.totals.totalTokens).toLocaleString("en"));
+  expect(fractional.totalTokens).toBe(addExact(1.5, direct.totals.totalTokens));
+  expect(formatExactCount(fractional.totalTokens, "en")).toBe(formatExactCount(addExact(1.5, direct.totals.totalTokens), "en"));
 });
 
 test("All day charts keep the combined exact total on overflow instead of dropping a ledger", () => {
@@ -190,8 +199,8 @@ test("All day charts keep the combined exact total on overflow instead of droppi
     models: [],
   } as UsageResponse;
   const fractional = usageOriginReport(fractionalDirect, fractionalOcx);
-  expect(fractional.totalTokens).toBe(16.5);
-  expect(fractional.days[0]!.exactTotalTokens).toBe(16.5);
+  expect(fractional.totalTokens).toBe("16.5");
+  expect(fractional.days[0]!.exactTotalTokens).toBe("16.5");
   expect(formatExactCount(fractional.days[0]!.exactTotalTokens!, "en")).toBe("16.5");
   expect(dayPlotTokens(fractional.days[0]!)).toBe(16.5);
 });
@@ -361,6 +370,96 @@ test("All overflow day keeps combined exact total in the summary and day chart l
   expect(overflowBar).toBeTruthy();
   expect(smallerBar).toBeTruthy();
   expect(heightOf(overflowBar)).toBeGreaterThan(heightOf(smallerBar));
+});
+
+test("All mixed large Direct + fractional OCX keeps exact decimal on every surface", async () => {
+  const huge = 9_007_199_254_740_990;
+  const exact = "9,007,199,254,740,991.5";
+  const rounded = "9,007,199,254,740,992";
+  direct = window => Response.json({
+    ...normalizeExternalDirectUsage(externalUsageSummary([day(0)], window), window),
+    totals: {
+      requests: 2, inputTokens: huge, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 0, thinkingTokens: 0, totalTokens: huge, directRefCostUsd: null,
+    },
+    days: [{
+      date: day(0),
+      requests: 2, inputTokens: huge, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 0, thinkingTokens: 0, totalTokens: huge, directRefCostUsd: null,
+      sources: [{
+        source: "agy-direct",
+        requests: 2, inputTokens: huge, cacheReadTokens: 0, cacheWriteTokens: 0,
+        outputTokens: 0, thinkingTokens: 0, totalTokens: huge, directRefCostUsd: null,
+      }],
+    }],
+    sources: [{
+      source: "agy-direct",
+      requests: 2, inputTokens: huge, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 0, thinkingTokens: 0, totalTokens: huge, directRefCostUsd: null,
+    }],
+    models: [{
+      source: "agy-direct", provider: "google-antigravity", model: "gemini-3-pro", costBasis: "subscription-included",
+      requests: 2, inputTokens: huge, cacheReadTokens: 0, cacheWriteTokens: 0,
+      outputTokens: 0, thinkingTokens: 0, totalTokens: huge, directRefCostUsd: null,
+    }],
+    nodes: [],
+    reconciled: { days: true, nodes: true, models: true },
+  });
+  dom.setFetch((async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/usage/external-direct") {
+      return direct({ since: url.searchParams.get("since")!, until: url.searchParams.get("until")! });
+    }
+    if (url.pathname !== "/api/usage") return new Response(null, { status: 503 });
+    usageCalls.push(url);
+    return Response.json({
+      ...nativeReport(url),
+      summary: {
+        requests: 1, measuredRequests: 1, reportedRequests: 1, unreportedRequests: 0, unsupportedRequests: 0,
+        estimatedRequests: 0, inputTokens: 1.5, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0,
+        totalTokens: 1.5, coverageRatio: 1, estimatedCostUsd: 0,
+      },
+      days: [
+        { date: day(1), requests: 1, measuredRequests: 1, totalTokens: 100, models: [] },
+        { date: day(0), requests: 1, measuredRequests: 1, totalTokens: 1.5, models: [] },
+      ],
+      models: [{ provider: "openai", model: "ocx-only-model", requests: 1, totalTokens: 1.5, inputTokens: 1.5, outputTokens: 0, shareRatio: 1 }],
+    });
+  }) as typeof fetch);
+  await mount();
+  await choose("All");
+  expect(report()).toContain(exact);
+  expect(report()).not.toContain(rounded);
+
+  const barsToggle = [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+    .find(button => button.textContent === "Bars");
+  expect(barsToggle).toBeTruthy();
+  await act(async () => { barsToggle!.click(); });
+  const daybars = [...host.querySelectorAll<HTMLButtonElement>("button.daybar")];
+  const barLabels = daybars.map(button => button.getAttribute("aria-label") ?? "").join("\n");
+  expect(barLabels).toContain(exact);
+  expect(barLabels).not.toContain(rounded);
+  const overflowBar = daybars.find(button => (button.getAttribute("aria-label") ?? "").includes(exact));
+  expect(overflowBar).toBeTruthy();
+  await act(async () => { overflowBar!.focus(); });
+  const dayTip = document.querySelector(".daybar-tip")?.textContent ?? "";
+  expect(dayTip).toContain(exact);
+  expect(dayTip).not.toContain(rounded);
+
+  const heatToggle = [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+    .find(button => button.textContent === "Calendar");
+  expect(heatToggle).toBeTruthy();
+  await act(async () => { heatToggle!.click(); });
+  const heatCells = [...host.querySelectorAll<HTMLButtonElement>("button.heatmap-cell")];
+  const heatLabels = heatCells.map(button => button.getAttribute("aria-label") ?? "").join("\n");
+  expect(heatLabels).toContain(exact);
+  expect(heatLabels).not.toContain(rounded);
+  const overflowCell = heatCells.find(button => (button.getAttribute("aria-label") ?? "").includes(exact));
+  expect(overflowCell).toBeTruthy();
+  await act(async () => { overflowCell!.focus(); });
+  const heatTip = document.querySelector(".heatmap-tip")?.textContent ?? "";
+  expect(heatTip).toContain(exact);
+  expect(heatTip).not.toContain(rounded);
 });
 
 test("All drops app filters it cannot apply to direct usage and OCX restores them", async () => {
