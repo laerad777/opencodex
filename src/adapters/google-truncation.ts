@@ -68,6 +68,7 @@ export function vertexTruncationErrorEvent(
   toolCallsStarted: number,
   usage?: OcxUsage,
   label = "Vertex AI",
+  sawVisibleOutput = false,
 ): Extract<AdapterEvent, { type: "error" }> {
   // The request log keeps the closed finish reason that ended the turn; the wire event is unchanged.
   return withProviderFailureFacts({
@@ -78,6 +79,6 @@ export function vertexTruncationErrorEvent(
     errorType: "upstream_error",
     ...(usage ? { usage } : {}),
     // A zero-call failure emitted nothing actionable, so the opt-in empty-completion guard may replay it.
-    ...(toolCallsStarted === 0 && finishReason !== "MAX_TOKENS" ? { replaySafeBeforeOutput: true } : {}),
+    ...(toolCallsStarted === 0 && !sawVisibleOutput && finishReason !== "MAX_TOKENS" ? { replaySafeBeforeOutput: true } : {}),
   } as const, { finishReason });
 }

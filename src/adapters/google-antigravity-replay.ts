@@ -467,21 +467,15 @@ export function antigravityReplaySessionKeysForTests(): string[] {
 }
 
 function extractSignature(part: Record<string, unknown>): string | undefined {
-  const direct = part.thoughtSignature ?? part.thought_signature;
-  if (
-    typeof direct === "string"
-    && direct.length >= MIN_SIGNATURE_LEN
-    && direct !== THOUGHT_SIGNATURE_BYPASS
-    && direct !== THOUGHT_SIGNATURE_CONTEXT_BYPASS
-  ) return direct;
   const extra = part.extra_content as { google?: { thought_signature?: unknown } } | undefined;
-  const nested = extra?.google?.thought_signature;
-  if (
-    typeof nested === "string"
-    && nested.length >= MIN_SIGNATURE_LEN
-    && nested !== THOUGHT_SIGNATURE_BYPASS
-    && nested !== THOUGHT_SIGNATURE_CONTEXT_BYPASS
-  ) return nested;
+  for (const candidate of [part.thoughtSignature, part.thought_signature, extra?.google?.thought_signature]) {
+    if (
+      typeof candidate === "string"
+      && candidate.length >= MIN_SIGNATURE_LEN
+      && candidate !== THOUGHT_SIGNATURE_BYPASS
+      && candidate !== THOUGHT_SIGNATURE_CONTEXT_BYPASS
+    ) return candidate;
+  }
   return undefined;
 }
 

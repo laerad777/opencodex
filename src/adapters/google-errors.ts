@@ -1,7 +1,7 @@
 import { parseUpstreamJsonPayload, safeUpstreamErrorString, sanitizeUpstreamErrorText } from "./upstream-http-error";
 import { isLocationUnsupportedMessage } from "../lib/errors";
 import { isConcurrentRequestLimit } from "../routing/concurrent-limit";
-import { googleErrorDetails, isAntigravityTosViolationBody } from "./google-error-details";
+import { googleErrorDetails, isAntigravityTosViolationBody, parseGoogleDurationMs } from "./google-error-details";
 
 export const ANTIGRAVITY_VALIDATION_REQUIRED_PREFIX = "Antigravity account validation required (VALIDATION_REQUIRED)";
 /** Leading words of every normalized Antigravity 403 that is not a validation demand (see `classifyGoogle`). */
@@ -35,8 +35,9 @@ function googleErrorDetail(payloadText: string): { message?: string; status?: st
     return { message: trimmed || undefined };
   }
   const parsed = parseUpstreamJsonPayload(trimmed);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const err = (parsed as { error?: { message?: unknown; status?: unknown } }).error;
+  const root = jsonRecord(Array.isArray(parsed) ? parsed[0] : parsed);
+  if (!root) return {};
+  const err = jsonRecord(Array.isArray(root.error) ? root.error[0] : root.error);
   return {
     message: safeUpstreamErrorString(err?.message),
     status: safeUpstreamErrorString(err?.status),
@@ -120,7 +121,8 @@ function detailTypeMatches(record: Record<string, unknown>, expected: string): b
 function googleErrorEnvelope(payloadText: string): Record<string, unknown> | undefined {
   const trimmed = payloadText.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
-  const parsed = jsonRecord(parseUpstreamJsonPayload(trimmed));
+  const raw = parseUpstreamJsonPayload(trimmed);
+  const parsed = jsonRecord(Array.isArray(raw) ? raw[0] : raw);
   if (!parsed) return undefined;
   const error = parsed.error;
   if (Array.isArray(error)) return jsonRecord(error[0]) ?? parsed;
@@ -146,7 +148,8 @@ function googleErrorReasons(payloadText: string): string[] {
 }
 
 function isGoogleRetryDuration(value: unknown): boolean {
-  return typeof value === "string" && /^\s*\d+(?:\.\d+)?\s*s\s*$/i.test(value);
+  if (typeof value !== "string") return false;
+  return /^\s*\d+(?:\.\d+)?\s*s\s*$/i.test(value) || parseGoogleDurationMs(value) !== undefined;
 }
 
 /** Whether a detail states a wait, including an explicit `0s`. */
@@ -202,7 +205,10 @@ function classifyGoogle(label: string, status: number | undefined, enumStatus: s
     || (status === 403 && enumStatus !== "PERMISSION_DENIED" && isConcurrentRequestLimit(403, text))) {
     return `${label} rate limit exceeded`;
   }
-  if (status === 401 || enumStatus === "UNAUTHENTICATED" || lower.includes("unauthenticated") || lower.includes("invalid authentication") || lower.includes("expired")) {
+  const canInferExpiredAuth = (!status || status < 500)
+    && enumStatus !== "DEADLINE_EXCEEDED"
+    && enumStatus !== "UNAVAILABLE";
+  if (status === 401 || enumStatus === "UNAUTHENTICATED" || lower.includes("unauthenticated") || lower.includes("invalid authentication") || (canInferExpiredAuth && lower.includes("expired"))) {
     // Keep the enum here too: the access-denial recovery accepts this wording only under it.
     return `${label} authentication failed${enumStatus === "PERMISSION_DENIED" ? GOOGLE_PERMISSION_DENIED_SUFFIX : ""}`;
   }
@@ -221,6 +227,9 @@ function classifyGoogle(label: string, status: number | undefined, enumStatus: s
   }
   if (status === 503 || enumStatus === "UNAVAILABLE" || lower.includes("overloaded") || lower.includes("unavailable")) {
     return `${label} server overloaded`;
+  }
+  if (enumStatus === "DEADLINE_EXCEEDED" || (status === 504 && !enumStatus) || lower.includes("deadline_exceeded") || lower.includes("deadline exceeded")) {
+    return `${label} deadline exceeded`;
   }
   if (status === 400 || status === 404 || enumStatus === "INVALID_ARGUMENT" || enumStatus === "NOT_FOUND" || lower.includes("invalid") || lower.includes("not found") || lower.includes("malformed")) {
     return `${label} invalid request`;

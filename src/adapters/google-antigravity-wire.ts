@@ -129,13 +129,14 @@ export function sanitizeAntigravityClaudeSignatures(contents: unknown[]): unknow
     if (!isModel) {
       // Non-model parts must not carry thought signatures.
       for (const part of raw.parts) {
+        if (!part || typeof part !== "object") continue;
         delete part.thoughtSignature;
         delete part.thought_signature;
       }
       continue;
     }
     // Model turn: drop thinking blocks lacking a valid signature.
-    raw.parts = raw.parts.filter(part => !(part.thought === true && !hasSignature(part)));
+    raw.parts = raw.parts.filter(part => !part || typeof part !== "object" || !(part.thought === true && !hasSignature(part)));
   }
   return contents;
 }

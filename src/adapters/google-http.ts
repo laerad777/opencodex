@@ -37,7 +37,7 @@ const GOOGLE_RETRY_MAX_MS = 2_000;
 
 // Google retries use RFC 9110 delta-seconds or HTTP-date from Fetch-normalized headers.
 function googleRetryAfterDelayMs(headers: Headers): number | undefined {
-  const raw = headers.get("retry-after");
+  const raw = headers.get("retry-after")?.trim();
   if (!raw) return undefined;
   if (!/\D/.test(raw)) return Math.min(Number(raw) * 1000, Number.MAX_SAFE_INTEGER);
   const now = Date.now();
@@ -209,7 +209,13 @@ export async function fetchGoogleWithRetry(
           return finalGoogleAnswer(label, res, activeRequest, ctx);
         }
       } else if (retryAfterMs === undefined) {
-        res = replaceGoogleRetryAfter(res);
+        let seconds: string | undefined;
+        if (res.status === 503 || res.status === 504) {
+          const peek = await readDisplaySafeErrorPayloadText(res.clone(), ctx.abortSignal);
+          seconds = extractGoogleRetryAfterSeconds(peek);
+          if (seconds !== undefined) retryAfterMs = Number(seconds) * 1000;
+        }
+        res = replaceGoogleRetryAfter(res, seconds);
       }
       if (lastAttempt) return finalGoogleAnswer(label, res, activeRequest, ctx);
       // Retry-After names the earliest send Google will serve.

@@ -96,6 +96,12 @@ function collectToolNames(body: JsonObject): string[] {
       }
     }
   }
+  if (isObject(body.toolConfig) && isObject(body.toolConfig.functionCallingConfig)
+    && Array.isArray(body.toolConfig.functionCallingConfig.allowedFunctionNames)) {
+    for (const name of body.toolConfig.functionCallingConfig.allowedFunctionNames) {
+      if (typeof name === "string" && name.length > 0) names.push(name);
+    }
+  }
   return names;
 }
 
@@ -166,7 +172,7 @@ function compileGenerationConfig(value: unknown): JsonObject | undefined {
   if (isObject(value.thinkingConfig)) {
     const thinking: JsonObject = {};
     if (typeof value.thinkingConfig.thinkingLevel === "string") {
-      const raw = value.thinkingConfig.thinkingLevel.toLowerCase();
+      const raw = value.thinkingConfig.thinkingLevel.trim().toLowerCase();
       const thinkingLevel = GOOGLE_THINKING_LEVELS.has(raw)
         ? raw
         : (["max", "ultra"].includes(raw) ? "high" : undefined);
@@ -205,9 +211,9 @@ function compileToolConfig(value: unknown, toWireName: (name: string) => string)
     out.mode = raw.mode.toUpperCase();
   }
   if (Array.isArray(raw.allowedFunctionNames)) {
-    const names = raw.allowedFunctionNames
-      .filter((name): name is string => typeof name === "string")
-      .map(toWireName);
+    const names = [...new Set(raw.allowedFunctionNames
+      .filter((name): name is string => typeof name === "string" && name.length > 0)
+      .map(toWireName))];
     if (names.length > 0) out.allowedFunctionNames = names;
   }
   return Object.keys(out).length > 0 ? { functionCallingConfig: out } : undefined;
@@ -260,7 +266,7 @@ function isGoogleToolSchemaErrorText(errorPayload: string): boolean {
 
 /** Upstream INVALID_ARGUMENT text blaming the thinking configuration. */
 function isGoogleThinkingConfigErrorText(errorPayload: string): boolean {
-  return /thinking[_ ]?(?:config|level)/i.test(errorPayload);
+  return /thinking[_ ]?(?:config|level|budget)/i.test(errorPayload);
 }
 
 interface GoogleInvalidRequestRepair {

@@ -212,10 +212,37 @@ interface GoogleFunctionCall {
 }
 
 function googlePartThoughtSignature(part: GoogleResponsePart): string | undefined {
-  const direct = part.thoughtSignature ?? part.thought_signature;
-  if (typeof direct === "string" && direct.length > 0) return direct;
-  const nested = part.extra_content?.google?.thought_signature;
-  return typeof nested === "string" && nested.length > 0 ? nested : undefined;
+  for (const value of [part.thoughtSignature, part.thought_signature, part.extra_content?.google?.thought_signature]) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+const GOOGLE_USAGE_KEYS = ["promptTokenCount", "toolUsePromptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "cachedContentTokenCount"] as const;
+const TRANSLATION_BUFFER_LIMIT_ERROR: Extract<AdapterEvent, { type: "error" }> = {
+  type: "error", status: 502, errorType: "upstream_error", code: "translation_buffer_limit",
+  message: "upstream translation buffer exceeded the safe limit",
+};
+
+function mergeGeminiUsageMetadata(target: Record<string, number>, raw: unknown): OcxUsage | undefined {
+  if (!isGoogleRecord(raw)) return undefined;
+  const next = { ...target };
+  let updated = false;
+  for (const key of GOOGLE_USAGE_KEYS) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) { next[key] = value; updated = true; }
+  }
+  const parsed = updated ? usageFromGemini(next) : undefined;
+  if (parsed) Object.assign(target, next);
+  return parsed;
+}
+
+function googleInlineError(rawError: unknown): { message: string; status?: unknown } {
+  if (typeof rawError === "string" && rawError.trim()) return { message: rawError };
+  const record = isGoogleRecord(rawError) ? rawError : Array.isArray(rawError) && isGoogleRecord(rawError[0]) ? rawError[0] : undefined;
+  const msg = typeof record?.message === "string" && record.message.trim() ? record.message : undefined;
+  const statusStr = typeof record?.status === "string" && record.status.trim() ? record.status : undefined;
+  return { message: msg ?? statusStr ?? "upstream error", status: record?.status };
 }
 
 /** Carry a Gemini thought signature with the exact function-call part that produced it. */
@@ -271,33 +298,13 @@ function googleStructuralValueType(value: unknown): string {
 }
 
 /** Gemini delivers one complete functionCall per part, so a missing name cannot be repaired by a later delta. */
-function diagnoseGoogleFunctionCalls(
-  parts: readonly GoogleResponsePart[],
-): InvalidGoogleFunctionCallDiagnostic | undefined {
+function diagnoseGoogleFunctionCalls(parts: readonly GoogleResponsePart[]): InvalidGoogleFunctionCallDiagnostic | undefined {
   for (let partIndex = 0; partIndex < parts.length; partIndex++) {
     const functionCall = parts[partIndex]?.functionCall;
     if (functionCall === undefined || functionCall === null) continue;
-    if (!isGoogleRecord(functionCall)) {
-      return {
-        reason: "function_call_not_object",
-        partIndex,
-        valueType: googleStructuralValueType(functionCall),
-      };
-    }
-    if (typeof functionCall.name !== "string") {
-      return {
-        reason: "function_call_name_invalid",
-        partIndex,
-        valueType: googleStructuralValueType(functionCall.name),
-      };
-    }
-    if (functionCall.name.trim().length === 0) {
-      return {
-        reason: "function_call_name_blank",
-        partIndex,
-        valueType: "string",
-      };
-    }
+    if (!isGoogleRecord(functionCall)) return { reason: "function_call_not_object", partIndex, valueType: googleStructuralValueType(functionCall) };
+    if (typeof functionCall.name !== "string") return { reason: "function_call_name_invalid", partIndex, valueType: googleStructuralValueType(functionCall.name) };
+    if (functionCall.name.trim().length === 0) return { reason: "function_call_name_blank", partIndex, valueType: "string" };
   }
   return undefined;
 }
@@ -308,14 +315,9 @@ function googleFunctionCall(part: GoogleResponsePart): GoogleFunctionCall | unde
   return { name: functionCall.name, args: functionCall.args };
 }
 
-function invalidGoogleFunctionCallEvent(
-  diagnostic: InvalidGoogleFunctionCallDiagnostic,
-): Extract<AdapterEvent, { type: "error" }> {
-  const subject = diagnostic.reason === "function_call_not_object"
-    ? "invalid function call"
-    : diagnostic.reason === "function_call_name_blank"
-      ? "blank function call name"
-      : "invalid function call name";
+function invalidGoogleFunctionCallEvent(diagnostic: InvalidGoogleFunctionCallDiagnostic): Extract<AdapterEvent, { type: "error" }> {
+  const subject = diagnostic.reason === "function_call_not_object" ? "invalid function call"
+    : diagnostic.reason === "function_call_name_blank" ? "blank function call name" : "invalid function call name";
   return {
     type: "error",
     message: `google response contained ${subject} (${diagnostic.reason}; partIndex=${diagnostic.partIndex}; valueType=${diagnostic.valueType}) — cannot dispatch`,
@@ -334,34 +336,21 @@ function diagnoseGoogleContent(content: unknown): InvalidGoogleShapeDiagnostic |
 // unchecked: `for (const part of {})` throws `{} is not iterable`, and a `[null]` element throws on
 // `part.thoughtSignature`.
 function diagnoseGoogleParts(parts: unknown): InvalidGoogleShapeDiagnostic | undefined {
-  if (!Array.isArray(parts)) {
-    return { reason: "parts_not_array", valueType: googleStructuralValueType(parts) };
-  }
+  if (!Array.isArray(parts)) return { reason: "parts_not_array", valueType: googleStructuralValueType(parts) };
   for (let partIndex = 0; partIndex < parts.length; partIndex++) {
-    const part: unknown = parts[partIndex];
-    if (!isGoogleRecord(part)) {
-      return { reason: "part_not_object", partIndex, valueType: googleStructuralValueType(part) };
-    }
+    if (!isGoogleRecord(parts[partIndex])) return { reason: "part_not_object", partIndex, valueType: googleStructuralValueType(parts[partIndex]) };
   }
   return undefined;
 }
 
-function invalidGoogleShapeEvent(
-  diagnostic: InvalidGoogleShapeDiagnostic,
-): Extract<AdapterEvent, { type: "error" }> {
+function invalidGoogleShapeEvent(diagnostic: InvalidGoogleShapeDiagnostic): Extract<AdapterEvent, { type: "error" }> {
   const at = diagnostic.partIndex !== undefined ? `; partIndex=${diagnostic.partIndex}` : "";
   // The subject names the rung that failed, so an operator reading a log can tell a broken
   // candidate list from a well-formed candidate whose parts are broken. The candidate subject keeps
   // the exact wording #1332 introduced as its prefix, so an existing grep still matches.
-  const subject = diagnostic.reason === "candidates_not_array" || diagnostic.reason === "candidate_not_object"
-    ? "candidates"
-    : diagnostic.reason === "content_not_object"
-      ? "content"
-      : "content parts";
-  return {
-    type: "error",
-    message: `google response contained invalid ${subject} (${diagnostic.reason}${at}; valueType=${diagnostic.valueType})`,
-  };
+  const subject = diagnostic.reason === "candidates_not_array" || diagnostic.reason === "candidate_not_object" ? "candidates"
+    : diagnostic.reason === "content_not_object" ? "content" : "content parts";
+  return { type: "error", message: `google response contained invalid ${subject} (${diagnostic.reason}${at}; valueType=${diagnostic.valueType})` };
 }
 
 /** Build Gemini transport and response parsing for AI Studio, Vertex, Cloud Code Assist or Go. */
@@ -777,6 +766,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         bufferBytes = nextBytes;
       };
       let pendingUsage: OcxUsage | undefined;
+      const mergedUsageMetadata: Record<string, number> = {};
       let toolCallsStarted = 0;
       let sawVisibleOutput = false;
       let lastFinishReason: string | undefined;
@@ -810,14 +800,14 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
 
         // Inline provider error inside a 200 stream → terminal error (see openai-chat.ts).
         if (chunk.error) {
-          const err = chunk.error as { message?: string; status?: unknown } | undefined;
+          const err = googleInlineError(chunk.error);
           // Clear-on-invalid: a signature rejection means our replayed thoughtSignatures are stale.
           // Drop the cache entry and durable store entry for rejected calls so the next turn
           // starts clean instead of re-injecting a bad sig.
-          handleSignatureRejection(err?.message);
+          handleSignatureRejection([err.message, typeof err.status === "string" ? err.status : ""].filter(Boolean).join(" "));
           // Only the closed RPC status class and finish reason ride along for the request log.
-          yield withProviderFailureFacts({ type: "error", message: err?.message ?? "upstream error" } as AdapterEvent,
-            { type: err?.status, finishReason: lastFinishReason });
+          yield withProviderFailureFacts({ type: "error", message: err.message } as AdapterEvent,
+            { type: err.status, finishReason: lastFinishReason });
           return "terminate";
         }
 
@@ -833,10 +823,11 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         }
         // usageMetadata is a top-level field independent of candidates; read it BEFORE the
         // candidates guard so a usage-only final chunk is not dropped.
-        if (root.usageMetadata) {
+        const parsedUsage = root.usageMetadata ? mergeGeminiUsageMetadata(mergedUsageMetadata, root.usageMetadata) : undefined;
+        if (parsedUsage) {
           // Accumulate usage; emit a single terminal `done` post-loop so usage is never
           // dropped on EOF and the stream never yields two `done` events.
-          pendingUsage = usageFromGemini(root.usageMetadata) ?? pendingUsage;
+          pendingUsage = parsedUsage;
           sawTerminalSignal = true;
         }
         const rawCandidates = root.candidates;
@@ -1020,7 +1011,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         // arrived (UNEXPECTED_TOOL_CALL / MALFORMED_RESPONSE), surfaces an error instead of a
         // silently incomplete done. Mirrors kiro-truncation.
         if (isGoogleTruncatedTurn(lastFinishReason, toolCallsStarted, sawVisibleOutput)) {
-          yield vertexTruncationErrorEvent(lastFinishReason, toolCallsStarted, pendingUsage, googleModeLabel(provider.googleMode));
+          yield vertexTruncationErrorEvent(lastFinishReason, toolCallsStarted, pendingUsage, googleModeLabel(provider.googleMode), sawVisibleOutput);
           return;
         }
         if (!sawAnyFrame || !sawTerminalSignal) {
@@ -1036,13 +1027,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
       } catch (error) {
         if (!isTranslatorBudgetExceededError(error)) throw error;
         try { await reader.cancel(error); } catch { /* already closed */ }
-        yield {
-          type: "error",
-          status: 502,
-          errorType: "upstream_error",
-          code: "translation_buffer_limit",
-          message: "upstream translation buffer exceeded the safe limit",
-        };
+        yield TRANSLATION_BUFFER_LIMIT_ERROR;
       } finally {
         budget.releaseRetained(bufferBytes, { kind: "live_transient" });
         reader.releaseLock();
@@ -1060,6 +1045,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
       }
       let rawText: string;
       let rawTextBytes = 0;
+      let retainedBytes = 0;
       try {
         const reader = response.body?.getReader();
         if (!reader) return [{ type: "error", message: "google response had no body" }];
@@ -1072,9 +1058,11 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
             total += value.byteLength;
             if (total > MAX_RESPONSE_BYTES) {
               await reader.cancel().catch(() => {});
+              budget.releaseRetained(retainedBytes, { kind: "retained_collectors" });
               return [{ type: "error", message: `google response too large (exceeded ${MAX_RESPONSE_BYTES} bytes)` }];
             }
             budget.chargeRetained(value.byteLength, { kind: "retained_collectors" });
+            retainedBytes += value.byteLength;
             chunks.push(value);
           }
         } finally {
@@ -1084,18 +1072,19 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         const bytesReservation = budget.reserveTransient(total, { kind: "retained_collectors" });
         const bytes = new Uint8Array(total);
         let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
         bytesReservation.commitRetained();
-        budget.releaseRetained(total, { kind: "retained_collectors" });
+        budget.releaseRetained(retainedBytes, { kind: "retained_collectors" });
+        retainedBytes = total;
         rawText = new TextDecoder().decode(bytes);
         rawTextBytes = Buffer.byteLength(rawText, "utf8");
         const textReservation = budget.reserveTransient(rawTextBytes, { kind: "retained_collectors" });
         textReservation.commitRetained();
-        budget.releaseRetained(total, { kind: "retained_collectors" });
+        budget.releaseRetained(retainedBytes, { kind: "retained_collectors" });
+        retainedBytes = rawTextBytes;
       } catch (err) {
+        if (retainedBytes > 0) budget.releaseRetained(retainedBytes, { kind: "retained_collectors" });
+        if (isTranslatorBudgetExceededError(err)) return [TRANSLATION_BUFFER_LIMIT_ERROR];
         return [{ type: "error", message: err instanceof Error ? err.message : "failed to read google response body" }];
       }
       let raw: Record<string, unknown>;
@@ -1115,8 +1104,9 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         const rawReservation = budget.reserveTransient(rawBytes, { kind: "retained_collectors" });
         rawReservation.commitRetained();
         budget.releaseRetained(rawTextBytes, { kind: "retained_collectors" });
-      } catch {
+      } catch (err) {
         budget.releaseRetained(rawTextBytes, { kind: "retained_collectors" });
+        if (isTranslatorBudgetExceededError(err)) return [TRANSLATION_BUFFER_LIMIT_ERROR];
         return [{ type: "error", message: "google response was not valid JSON" }];
       }
       const finish = (events: AdapterEvent[]): AdapterEvent[] => {
@@ -1126,9 +1116,9 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         return events;
       };
       if (raw.error) {
-        const err = raw.error as { message?: string };
-        handleSignatureRejection(err.message);
-        return finish([{ type: "error", message: err.message ?? "upstream error" }]);
+        const err = googleInlineError(raw.error);
+        handleSignatureRejection([err.message, typeof err.status === "string" ? err.status : ""].filter(Boolean).join(" "));
+        return finish([{ type: "error", message: err.message }]);
       }
       // Antigravity (CCA) nests the standard Gemini payload under `response`; unwrap it.
       let json = raw;
@@ -1240,6 +1230,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
           toolCallsStarted,
           usageFromGemini(json.usageMetadata),
           googleModeLabel(provider.googleMode),
+          sawVisibleOutput,
         )]);
       }
 

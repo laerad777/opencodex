@@ -209,8 +209,8 @@ function isRecord(value: unknown): value is Schema {
 function resolveLocalPointer(ref: string, root: unknown): unknown {
   if (!ref.startsWith("#/")) return undefined;
   let node = root;
-  for (const part of decodeURIComponent(ref.slice(2)).split("/")) {
-    const segment = part.replace(/~1/g, "/").replace(/~0/g, "~");
+  for (const part of ref.slice(2).split("/")) {
+    const segment = decodeURIComponent(part).replace(/~1/g, "/").replace(/~0/g, "~");
     if (Array.isArray(node)) node = /^(?:0|[1-9]\d*)$/.test(segment) ? node[Number(segment)] : undefined;
     else if (isRecord(node) && Object.hasOwn(node, segment)) node = node[segment];
     else return undefined;
