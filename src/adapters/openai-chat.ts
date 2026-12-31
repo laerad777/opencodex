@@ -89,6 +89,24 @@ function canSerializeOpenAIChatServiceTier(
   return decision.kind === "set" || decision.kind === "forward-caller";
 }
 
+const USAGE_NUMBER_KEYS = ["prompt_tokens", "completion_tokens", "input_tokens", "output_tokens"] as const;
+const USAGE_DETAIL_KEYS = ["prompt_tokens_details", "input_tokens_details", "completion_tokens_details", "output_tokens_details"] as const;
+function validUsageRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(value)) return undefined;
+  return USAGE_NUMBER_KEYS.some(k => typeof value[k] === "number") || USAGE_DETAIL_KEYS.some(k => isRecord(value[k])) ? value : undefined;
+}
+function appendSseBuffer(budget: TranslatorBudget, encoder: TextEncoder, buffer: string, bufferBytes: number, chunk: string) {
+  const nextBufferBytes = bufferBytes + encoder.encode(chunk).byteLength;
+  if (nextBufferBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) throw new Error(`translation SSE event exceeded ${TRANSLATOR_MAX_SSE_EVENT_BYTES} bytes`, { cause: { code: "translation_buffer_limit" } });
+  const reservation = budget.reserveTransient(nextBufferBytes, { kind: "live_transient" });
+  try {
+    const nextBuffer = buffer + chunk;
+    reservation.commitRetained();
+    budget.releaseRetained(bufferBytes, { kind: "live_transient" });
+    return { buffer: nextBuffer, bufferBytes: nextBufferBytes };
+  } catch (error) { reservation.release(); throw error; }
+}
+
 export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAdapter {
   let lastRequestedModelId: string | undefined;
   let freeformTools = new Map<string, FreeformToolIdentity>();
@@ -379,16 +397,14 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
 
         let chunk: unknown;
-        try {
-          chunk = JSON.parse(payload);
-        } catch {
+        try { chunk = JSON.parse(payload); } catch {
           tierMetadata?.markResponseUnparseable();
-          return yield* terminateWithError({ type: "error", message: "malformed upstream SSE data frame" });
+          return yield* terminateWithError({ type: "error", message: "malformed upstream SSE data frame", ...(pendingUsage !== undefined ? { usage: pendingUsage } : {}) });
         }
         if (!isRecord(chunk)) return "continue";
         observeChatResponseFacts(tierMetadata, chunk);
-
-        if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>);
+        const validUsage = validUsageRecord(chunk.usage);
+        if (validUsage) pendingUsage = usageFromOpenAIChat(validUsage);
 
         const chunkError = chunk.error ?? chunk.last_error;
         if (chunkError !== undefined && chunkError !== null) {
@@ -414,7 +430,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           return yield* terminateWithError(event);
         }
         if (typeof choice.finish_reason === "string" && choice.finish_reason) finishReason = choice.finish_reason;
-        const delta = choice.delta;
+        const delta = isRecord(choice.delta) ? choice.delta : undefined;
         if (delta) {
           const detailSegments = reasoningDetailsOptIn ? reasoningDetailSegmentsFrom(delta) : [];
           if (detailSegments.length > 0) {
@@ -527,7 +543,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
               }
 
               if (idDelta && !call.id) call.id = idDelta;
-              if (typeof rawName === "string" && rawName && !call.name) call.name = rawName;
+              if (typeof rawName === "string" && rawName.trim() && !call.name.trim()) call.name = rawName;
               if (typeof rawArguments === "string") call.sawArgumentsString = true;
               if (!call.providerMetadata) { const meta = chatToolCallGoogleMetadata(rawToolCall, provider.baseUrl); if (meta) { budget.chargeRetained(budgetEncoder.encode(meta.google.thoughtSignature).byteLength, { kind: "tool_args", callId: call.key }); call.providerMetadata = meta; } }
               // Tool-call deltas are BUFFERED until a terminal signal, so this adapter can consume
@@ -565,39 +581,21 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           const { done, value } = await reader.read();
           if (done) break;
           const decoded = decoder.decode(value, { stream: true });
-          const nextBufferBytes = bufferBytes + budgetEncoder.encode(decoded).byteLength;
-          if (nextBufferBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) {
-            throw new Error(`translation SSE event exceeded ${TRANSLATOR_MAX_SSE_EVENT_BYTES} bytes`, {
-              cause: { code: "translation_buffer_limit" },
-            });
-          }
-          const appendReservation = budget.reserveTransient(nextBufferBytes, { kind: "live_transient" });
-          try {
-            buffer += decoded;
-            appendReservation.commitRetained();
-            budget.releaseRetained(bufferBytes, { kind: "live_transient" });
-          } catch (error) {
-            appendReservation.release();
-            throw error;
-          }
-          bufferBytes = nextBufferBytes;
-
-          const lines = decoded.includes("\n") ? buffer.split("\n") : [buffer];
+          ({ buffer, bufferBytes } = appendSseBuffer(budget, budgetEncoder, buffer, bufferBytes, decoded));
+          if (!decoded.includes("\n")) continue;
+          const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
-          const residualBytes = lines.length ? budgetEncoder.encode(buffer).byteLength : bufferBytes;
-          const residualReservation = budget.reserveTransient(residualBytes, { kind: "live_transient" });
-          residualReservation.commitRetained();
-          budget.releaseRetained(bufferBytes, { kind: "live_transient" });
+          const residualBytes = buffer.length > 0 ? budgetEncoder.encode(buffer).byteLength : 0;
+          if (residualBytes > 0) {
+            const residualReservation = budget.reserveTransient(residualBytes, { kind: "live_transient" });
+            try { residualReservation.commitRetained(); budget.releaseRetained(bufferBytes, { kind: "live_transient" }); } catch (error) { residualReservation.release(); throw error; }
+          } else budget.releaseRetained(bufferBytes, { kind: "live_transient" });
           bufferBytes = residualBytes;
-
-          for (const line of lines) {
-            if ((yield* handleDataLine(line)) === "terminate") return;
-          }
+          for (const line of lines) if ((yield* handleDataLine(line)) === "terminate") return;
         }
-
-        if (buffer.length > 0) {
-          if ((yield* handleDataLine(buffer)) === "terminate") return;
-        }
+        const trailing = decoder.decode();
+        if (trailing.length > 0) ({ buffer, bufferBytes } = appendSseBuffer(budget, budgetEncoder, buffer, bufferBytes, trailing));
+        if (buffer.length > 0 && (yield* handleDataLine(buffer)) === "terminate") return;
         yield* emitContent(inlineThink.flush());
         const sawFinish = finishReason !== undefined;
         if (!sawFinish && pendingToolCalls.length > 0) {
@@ -609,20 +607,13 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             yield { type: "done", usage: pendingUsage };
             return;
           }
-          debugProviderDiagnostic("openai-chat", "stream-truncated", {
-            finishReason: null,
-            hadUsage: pendingUsage !== undefined,
-            pendingToolCalls: pendingToolCalls.length,
-          });
-          yield* terminateWithError({ type: "error", message: "upstream stream ended mid tool call without a terminal signal — possible truncation" });
+          debugProviderDiagnostic("openai-chat", "stream-truncated", { finishReason: null, hadUsage: pendingUsage !== undefined, pendingToolCalls: pendingToolCalls.length });
+          yield* terminateWithError({ type: "error", message: "upstream stream ended mid tool call without a terminal signal — possible truncation", ...(pendingUsage !== undefined ? { usage: pendingUsage } : {}) });
           return;
         }
         if (!sawFinish && !sawUserFacingOutput) {
-          debugProviderDiagnostic("openai-chat", "stream-truncated", {
-            finishReason: finishReason ?? null,
-            hadUsage: pendingUsage !== undefined,
-          });
-          yield* terminateWithError({ type: "error", message: "upstream stream ended without a terminal signal ([DONE] or finish_reason) — possible truncation" });
+          debugProviderDiagnostic("openai-chat", "stream-truncated", { finishReason: finishReason ?? null, hadUsage: pendingUsage !== undefined });
+          yield* terminateWithError({ type: "error", message: "upstream stream ended without a terminal signal ([DONE] or finish_reason) — possible truncation", ...(pendingUsage !== undefined ? { usage: pendingUsage } : {}) });
           return;
         }
         if ((yield* flushToolCalls(sawFinish)) === "terminate") return; // A cut stream never synthesizes a bare call.
@@ -677,7 +668,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
       try {
         const payload = unwrapChatCompletionPayload(json);
         if (payload !== json) observeChatResponseProvider(tierMetadata, payload);
-        const usage = usageFromOpenAIChat(payload.usage as Record<string, unknown> | undefined);
+        const usage = usageFromOpenAIChat(validUsageRecord(payload.usage));
         const error = payload.error ?? payload.last_error;
         if (json.success === false && error === undefined) {
           return [{

@@ -1,6 +1,5 @@
 import type { CodexAccountMode, OcxConfig, OcxProviderConfig, ProviderCostOverlay } from "../types";
 import { OPENAI_PROVIDER_TIER_VERSION } from "../types";
-import { openaiResponsesUrl } from "../adapters/openai-responses-url";
 import { COST4_RATE_KEYS, validCost4 } from "../usage/user-cost-validation";
 import { OPENAI_CODEX_PROVIDER_ID, LEGACY_OPENAI_MULTI_PROVIDER_ID, LEGACY_CHATGPT_PROVIDER_ID, CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "./openai-tiers-destination";
 export { OPENAI_CODEX_PROVIDER_ID, LEGACY_OPENAI_MULTI_PROVIDER_ID, OPENAI_API_PROVIDER_ID, LEGACY_CHATGPT_PROVIDER_ID, CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger, isOpenAiOperatedResponsesDestination, supportsPlaintextV2AgentMessages, destinationDecodesNativeCompactionBlob } from "./openai-tiers-destination";
@@ -259,6 +258,7 @@ export function projectOpenAiTierMigration(config: OcxConfig): OpenAiTierMigrati
     && !legacyMulti
     && !Object.hasOwn(projected.providers, LEGACY_CHATGPT_PROVIDER_ID)
     && projected.defaultProvider !== LEGACY_OPENAI_MULTI_PROVIDER_ID
+    && projected.defaultProvider !== LEGACY_CHATGPT_PROVIDER_ID
     && !knownLegacyReference
   ) {
     return { config: projected, changed: false, resolvedMode, warnings: [] };

@@ -39,7 +39,7 @@ export function describeUpstreamConnectFailure(err: unknown, connectMs: number):
  * or a log line.
  */
 function redactUrlUserinfo(detail: string): string {
-  return detail.replace(/(https?:\/\/)[^/\s"'@]*@/g, "$1<redacted>@");
+  return detail.replace(/(https?:\/\/)[^/\s"']*@/g, "$1<redacted>@");
 }
 
 function extractHostname(detail: string): string | null {
